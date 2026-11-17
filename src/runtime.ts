@@ -30,6 +30,11 @@ import {
   type RuntimeModelFrame,
 } from './protocol.js'
 import { installMulticaTerminalEnvironment } from './environment.js'
+import {
+  settleCancelled as settleCancelledAgent,
+  waitForQuiescence,
+  type SubagentLifecycle,
+} from './lifecycle.js'
 import { PLUGIN_VERSION } from './version.js'
 
 interface ActiveRun {
@@ -37,6 +42,8 @@ interface ActiveRun {
   agent?: Agent
   firstSeq: number
   cancelRequested: boolean
+  /** Aborted on cancel so a pending subagent wait cannot hold the result frame. */
+  cancel: AbortController
   lastText: string
   endReason?: TurnEndReason
   toolNames: Map<string, string>
@@ -264,11 +271,39 @@ function observeSessionEvent(active: ActiveRun, session: Agent['session'], event
   if (event.type === 'turn/end') active.endReason = event.data.reason
 }
 
-async function drainContinuableSubagents(ctx: Context, agent: Agent): Promise<void> {
-  const subagents = ctx.get('subagents') as {
-    drainContinuableDescendants?(parents: readonly Agent[]): Promise<void>
-  } | undefined
-  await subagents?.drainContinuableDescendants?.([agent])
+/**
+ * The slice of DSH's optional `subagents` service this bridge drives. DSH 0.2.1
+ * exposes `drainDescendants`; 0.2.2 keeps `drainContinuableDescendants` for the
+ * same drain, so accept either and fall back to a no-op when neither exists.
+ */
+function subagentLifecycle(ctx: Context): SubagentLifecycle | undefined {
+  const service = ctx.get('subagents') as
+    | (Partial<SubagentLifecycle> & {
+        drainContinuableDescendants?(parents: readonly Agent[]): Promise<void>
+      })
+    | undefined
+  if (service === undefined) return undefined
+  return {
+    waitForChildren: (parent) => service.waitForChildren?.(parent) ?? Promise.resolve(false),
+    drainDescendants: (parents) =>
+      service.drainDescendants?.(parents) ?? service.drainContinuableDescendants?.(parents) ?? Promise.resolve(),
+  }
+}
+
+/** Stop descendants, then converge the cancelled root without joining child-woken rounds. */
+function settleCancelled(ctx: Context, agent: Agent): Promise<void> {
+  return settleCancelledAgent(subagentLifecycle(ctx), agent, (error) => {
+    writeDiagnostic(`subagent drain failed: ${errorMessage(error)}`)
+  })
+}
+
+/** Settle any still-running descendants before the root handle is disposed. */
+async function drainDescendants(ctx: Context, agent: Agent): Promise<void> {
+  try {
+    await subagentLifecycle(ctx)?.drainDescendants([agent])
+  } catch (error: unknown) {
+    writeDiagnostic(`subagent drain failed: ${errorMessage(error)}`)
+  }
 }
 
 function resultFromReason(active: ActiveRun): Omit<Extract<OutboundFrame, { type: 'result' }>, 'v' | 'type' | 'request_id' | 'session_id'> {
@@ -367,14 +402,16 @@ async function execute(ctx: Context, active: ActiveRun): Promise<number> {
       session_id: String(handle.agent.session.id),
       resumed: created.resumed,
     })
+    let outcome: 'settled' | 'cancelled' = active.cancelRequested ? 'cancelled' : 'settled'
     if (!active.cancelRequested) {
       handle.agent.followup(createUserMessage({
         content: [{ type: 'text', text: active.command.prompt }],
         source: { kind: 'user' },
       }))
-      await handle.agent.whenIdle()
+      outcome = await waitForQuiescence(subagentLifecycle(ctx), handle.agent, active.cancel.signal)
     }
-    await drainContinuableSubagents(ctx, handle.agent)
+    if (outcome === 'cancelled' || active.cancelRequested) await settleCancelled(ctx, handle.agent)
+    else await drainDescendants(ctx, handle.agent)
     await sessions.flush(handle.agent.session)
     const sessionId = String(handle.agent.session.id)
     const result = resultFromReason(active)
@@ -391,8 +428,7 @@ async function execute(ctx: Context, active: ActiveRun): Promise<number> {
   } catch (error: unknown) {
     if (handle !== undefined) {
       try {
-        handle.agent.cancel({ kind: 'user' })
-        await handle.agent.whenIdle()
+        await settleCancelled(ctx, handle.agent)
         await sessions.flush(handle.agent.session)
         await handle.dispose()
       } catch (cleanupError: unknown) {
@@ -452,6 +488,7 @@ async function stdio(ctx: Context): Promise<number> {
           command,
           firstSeq: Number.MAX_SAFE_INTEGER,
           cancelRequested: false,
+          cancel: new AbortController(),
           lastText: '',
           toolNames: new Map(),
         }
@@ -465,6 +502,7 @@ async function stdio(ctx: Context): Promise<number> {
       const active = activeRef.current
       if (active === undefined || command.request_id !== active.command.request_id || activeRef.finished) return
       active.cancelRequested = true
+      active.cancel.abort()
       active.agent?.cancel({ kind: 'user' })
     } catch (error: unknown) {
       protocolError('INVALID_COMMAND', errorMessage(error))
@@ -475,6 +513,7 @@ async function stdio(ctx: Context): Promise<number> {
         rejectExecute = undefined
       } else if (active !== undefined) {
         active.cancelRequested = true
+        active.cancel.abort()
         active.agent?.cancel({ kind: 'user' })
       }
     }

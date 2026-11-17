@@ -12,11 +12,13 @@
   config:
     root: !!js process.env.MULTICA_DSH_SESSION_ROOT ?? dshHomePath('sessions')
 
+# DSH 0.2 renamed `persona` to `personaPrefix` and removed the `{{cwd}}`
+# variable; the working-directory service now injects the directory itself.
 - id: system-prompt
   config:
-    persona: >-
+    personaPrefix: >-
       You are a coding agent powered by the {{model}} model and running for Multica.
-      Your working directory is {{cwd}}. This runtime is headless: do not call
+      This runtime is headless: do not call
       ask_user_question. When a genuinely user-owned decision blocks progress,
       explain the decision and available options in your final response.
 
