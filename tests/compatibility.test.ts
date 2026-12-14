@@ -61,13 +61,21 @@ describe('DSH dependency compatibility contract', () => {
     expect([...ranges], 'DSH packages share one version range').toHaveLength(1)
   })
 
-  it('keeps the Cordis runtime on caret ranges in both dependency sections', async () => {
+  // Cordis is the one exception to the floating-caret policy. Every DSH 0.2.2
+  // package declares `@deepseek-ai/cordis: ~4.1.0`, and the typert protocol in
+  // that family reads `ctx.root` in a way Cordis 4.2 rejects with "cannot get
+  // property root without inject" — a caret range would float a minor bump in
+  // and break every model/service lookup. Pin the minor, and keep it identical
+  // in both sections so a local and a host install cannot drift apart.
+  it('keeps the Cordis runtime on one tilde range across both dependency sections', async () => {
     const manifest = await readManifest()
+    const ranges = new Set<string>()
 
     for (const packageName of cordisPackages) {
       const peer = manifest.peerDependencies[packageName]
-      expect(peer, `${packageName} peer range`).toMatch(/^\^/)
+      expect(peer, `${packageName} peer range`).toMatch(/^~/)
       expect(manifest.devDependencies[packageName], `${packageName} dev range`).toBe(peer)
+      ranges.add(peer)
     }
   })
 

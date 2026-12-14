@@ -9,7 +9,7 @@ import type {
   AgentOptions,
   ModelSelection,
 } from '@deepseek-ai/dsh-agent'
-import { createUserMessage, ReasoningEffortId, type ContentBlock } from '@deepseek-ai/dsh-llm'
+import { createUserMessage, type ContentBlock } from '@deepseek-ai/dsh-llm'
 import * as McpClient from '@deepseek-ai/dsh-mcp-client'
 import { SessionId, type SessionEvent, type TurnEndReason } from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/cordis-plugin-loader'
@@ -30,6 +30,7 @@ import {
   type RuntimeModelFrame,
 } from './protocol.js'
 import { installMulticaTerminalEnvironment } from './environment.js'
+import { resolveSelection, selectRunModel } from './model-selection.js'
 import {
   settleCancelled as settleCancelledAgent,
   waitForQuiescence,
@@ -49,7 +50,7 @@ interface ActiveRun {
   toolNames: Map<string, string>
 }
 
-class ResumeRejectedError extends Error {
+export class ResumeRejectedError extends Error {
   constructor(message: string, options?: ErrorOptions) {
     super(message, options)
     this.name = 'ResumeRejectedError'
@@ -133,25 +134,6 @@ async function listModels(ctx: Context): Promise<RuntimeModelFrame[]> {
     }
   }
   return result.sort((a, b) => a.provider.localeCompare(b.provider) || a.label.localeCompare(b.label))
-}
-
-async function resolveSelection(ctx: Context, command: ExecuteCommand): Promise<ModelSelection> {
-  const defaultModel = ctx.get('agentDefaultModel')
-  const llm = ctx.get('llm')
-  if (defaultModel === undefined || llm === undefined) throw new Error('DSH model services are unavailable')
-  const base = command.model === undefined
-    ? defaultModel.currentSelection()
-    : { provider: command.model.provider, model: command.model.id }
-  const info = await llm.resolveModelInfo(base.provider, base.model)
-  const effort = command.reasoning_effort ?? command.model?.reasoning_effort
-  if (effort !== undefined && !info.reasoning?.efforts.some(item => String(item.id) === effort)) {
-    throw new Error(`reasoning effort ${effort} is not supported by ${base.provider}/${base.model}`)
-  }
-  return {
-    provider: base.provider,
-    model: base.model,
-    ...effort === undefined ? {} : { reasoningEffort: ReasoningEffortId(effort) },
-  }
 }
 
 function mcpConfig(server: McpServerInput, taskCwd: string): McpClient.Config {
@@ -272,9 +254,10 @@ function observeSessionEvent(active: ActiveRun, session: Agent['session'], event
 }
 
 /**
- * The slice of DSH's optional `subagents` service this bridge drives. DSH 0.2.1
- * exposes `drainDescendants`; 0.2.2 keeps `drainContinuableDescendants` for the
- * same drain, so accept either and fall back to a no-op when neither exists.
+ * The slice of DSH's optional `subagents` service this bridge drives. DSH 0.2.2
+ * renamed `waitForChildren` to `waitForTreeWork` and swapped `drainDescendants`
+ * for `drainContinuableDescendants`, so accept either name for both and fall
+ * back to a no-op when neither exists.
  */
 function subagentLifecycle(ctx: Context): SubagentLifecycle | undefined {
   const service = ctx.get('subagents') as
@@ -283,10 +266,19 @@ function subagentLifecycle(ctx: Context): SubagentLifecycle | undefined {
       })
     | undefined
   if (service === undefined) return undefined
+  // Forward only the names this DSH build actually exposes: a stub returning
+  // false would win the `??` fallback in joinTreeWork and mask the real one.
+  const waitForTreeWork = service.waitForTreeWork
+  const waitForChildren = service.waitForChildren
+  const drainDescendants = service.drainDescendants
+  const drainContinuableDescendants = service.drainContinuableDescendants
   return {
-    waitForChildren: (parent) => service.waitForChildren?.(parent) ?? Promise.resolve(false),
+    ...waitForTreeWork === undefined ? {} : { waitForTreeWork: (root: Agent) => waitForTreeWork.call(service, root) },
+    ...waitForChildren === undefined ? {} : { waitForChildren: (parent: Agent) => waitForChildren.call(service, parent) },
     drainDescendants: (parents) =>
-      service.drainDescendants?.(parents) ?? service.drainContinuableDescendants?.(parents) ?? Promise.resolve(),
+      drainDescendants?.call(service, parents)
+        ?? drainContinuableDescendants?.call(service, parents)
+        ?? Promise.resolve(),
   }
 }
 
@@ -336,14 +328,19 @@ function resultFromReason(active: ActiveRun): Omit<Extract<OutboundFrame, { type
   }
 }
 
-async function createOrResumeAgent(
+export async function createOrResumeAgent(
   ctx: Context,
-  active: ActiveRun,
+  active: Pick<ActiveRun, 'command' | 'cancelRequested'>,
   selection: ModelSelection,
 ): Promise<{ handle: AgentHandle; resumed: boolean }> {
   const agents = ctx.get('agents')
   if (agents === undefined) throw new Error('DSH agent registry is unavailable')
-  const setup = async (agentCtx: Context): Promise<void> => {
+  const setup = async (agentCtx: Context, agent: Agent): Promise<void> => {
+    // Reject a foreign working directory before any model selection is written:
+    // a session about to be refused must not have its model projection mutated.
+    if (active.command.resume_session_id !== undefined && !await sameDirectory(agent.session.header.cwd, active.command.cwd)) {
+      throw new ResumeRejectedError('the resumed DSH session belongs to a different working directory')
+    }
     agentCtx.on('approval/request', (_request, next) => {
       if (active.cancelRequested) return Promise.resolve<ApprovalOutcome>('cancelled')
       return Promise.resolve<ApprovalOutcome>('allowed-once').catch(() => next())
@@ -351,12 +348,11 @@ async function createOrResumeAgent(
     for (const server of active.command.mcp_servers) {
       await agentCtx.plugin(McpClient, mcpConfig(server, active.command.cwd))
     }
+    selectRunModel(agentCtx, agent, selection)
   }
-  const options: AgentOptions = {
-    provider: selection.provider,
-    model: selection.model,
-    ...selection.reasoningEffort === undefined ? {} : { reasoningEffort: selection.reasoningEffort },
-  }
+  // DSH 0.2.2 records the run's selection through agent.model.select() in
+  // setup; agentOptions only supplies the fallback route.
+  const options: AgentOptions = selection
   if (active.command.resume_session_id === undefined) {
     const handle = await agents.create({
       sessionId: SessionId(`multica-${randomUUID()}`),
@@ -374,11 +370,10 @@ async function createOrResumeAgent(
       setup,
     })
   } catch (error: unknown) {
+    // Keep the directory rejection intact; re-wrapping it would replace its
+    // message with the generic resume failure.
+    if (error instanceof ResumeRejectedError) throw error
     throw new ResumeRejectedError(`could not resume DSH session ${active.command.resume_session_id}`, { cause: error })
-  }
-  if (!await sameDirectory(handle.agent.session.header.cwd, active.command.cwd)) {
-    await handle.dispose()
-    throw new ResumeRejectedError('the resumed DSH session belongs to a different working directory')
   }
   return { handle, resumed: true }
 }

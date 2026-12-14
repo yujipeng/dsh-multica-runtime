@@ -64,3 +64,9 @@ export function apply(ctx: Context): void {
 
 export * from './protocol.js'
 export * from './environment.js'
+
+// `./runtime.js` and `./model-selection.js` are deliberately NOT re-exported
+// here: both import the full DSH agent/LLM graph, and a static re-export would
+// evaluate them on probe. Probe must answer before that graph is loaded, so
+// `run`, `createOrResumeAgent`, and `ResumeRejectedError` are imported straight
+// from `./runtime.js` by the callers that need them.

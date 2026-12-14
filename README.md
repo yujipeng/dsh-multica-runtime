@@ -24,6 +24,12 @@ The DSH packages used by this plugin are public npm packages. This checkout
 deliberately pins no resolved dependency graph: the `@deepseek-ai/dsh-*`
 packages float on caret ranges and no lockfile is committed, so a fresh install
 resolves the newest release on the same channel DSH itself is installed from.
+This build is validated against the DSH 0.2.2 channel.
+
+Model selection is applied with `agent.model.select()` plus DSH 0.2.2's
+single-argument `installModelSelection(agentCtx)`, so a model or reasoning
+effort change reaches resumed sessions as well as new ones; the older
+`ModelSelectionRef` rewrite no longer persists on a resumed session.
 
 ```bash
 pnpm install

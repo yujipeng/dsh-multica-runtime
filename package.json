@@ -30,7 +30,8 @@
     "check": "pnpm typecheck && pnpm test && pnpm build"
   },
   "engines": {
-    "node": "^22.19.0 || >=24.0.0"
+    "node": "^22.19.0 || >=24.0.0",
+    "dsh": ">=0.2.2-rc.1 <0.3.0"
   },
   "dsh": {
     "bundle": {
@@ -38,8 +39,8 @@
     }
   },
   "peerDependencies": {
-    "@deepseek-ai/cordis": "^4.1.0",
-    "@deepseek-ai/cordis-plugin-loader": "^1.1.0",
+    "@deepseek-ai/cordis": "~4.1.0",
+    "@deepseek-ai/cordis-plugin-loader": "~1.1.0",
     "@deepseek-ai/dsh-agent": "^0.2.2-rc.1",
     "@deepseek-ai/dsh-agent-default-model": "^0.2.2-rc.1",
     "@deepseek-ai/dsh-cmdline": "^0.2.2-rc.1",
@@ -82,14 +83,17 @@
     }
   },
   "devDependencies": {
-    "@deepseek-ai/cordis": "^4.1.0",
-    "@deepseek-ai/cordis-plugin-loader": "^1.1.0",
+    "@deepseek-ai/cordis": "~4.1.0",
+    "@deepseek-ai/cordis-plugin-loader": "~1.1.0",
     "@deepseek-ai/dsh-agent": "^0.2.2-rc.1",
     "@deepseek-ai/dsh-agent-default-model": "^0.2.2-rc.1",
+    "@deepseek-ai/dsh-agent-loop": "^0.2.2-rc.1",
+    "@deepseek-ai/dsh-agent-loop-testkit": "^0.2.2-rc.1",
     "@deepseek-ai/dsh-attachment": "^0.2.2-rc.1",
     "@deepseek-ai/dsh-brand": "^0.2.2-rc.1",
     "@deepseek-ai/dsh-cmdline": "^0.2.2-rc.1",
     "@deepseek-ai/dsh-credentials": "^0.2.2-rc.1",
+    "@deepseek-ai/dsh-fs-local": "^0.2.2-rc.1",
     "@deepseek-ai/dsh-http-proxy": "^0.2.2-rc.1",
     "@deepseek-ai/dsh-llm": "^0.2.2-rc.1",
     "@deepseek-ai/dsh-mcp-client": "^0.2.2-rc.1",
@@ -105,6 +109,7 @@
     "@deepseek-ai/dsh-typert-protocol": "^0.2.2-rc.1",
     "@deepseek-ai/dsh-user-approval": "^0.2.2-rc.1",
     "@deepseek-ai/dsh-util-values": "^0.2.2-rc.1",
+    "@deepseek-ai/dsh-working-directory": "^0.2.2-rc.1",
     "@types/node": "^22.20.0",
     "commander": "^15.0.0",
     "typescript": "6.0.3",
