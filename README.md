@@ -20,16 +20,25 @@ a versioned JSONL protocol over stdio and composes over
 For a complete Linux/macOS installation walkthrough, see the
 [Linux/macOS installation guide](docs/install-agent-runtime.md).
 
-The DSH packages used by this plugin are public npm packages. This checkout
-deliberately pins no resolved dependency graph: the `@deepseek-ai/dsh-*`
-packages float on caret ranges and no lockfile is committed, so a fresh install
-resolves the newest release on the same channel DSH itself is installed from.
-This build is validated against the DSH 0.2.2 channel.
+The DSH packages used by this plugin are public npm packages. This build is
+validated against the DSH `0.3.0-rc.1` channel and declares that in
+`engines.dsh` (`>=0.3.0-rc.1 <0.4.0`); DSH refuses to load the bundle outside
+it. DSH 0.3 peer-depends on its own packages at exact versions, so the
+`@deepseek-ai/dsh-*` entries are pinned to one release rather than floating on
+a caret range. `@deepseek-ai/cordis` stays on `~4.2.0` — the whole 0.3 family
+declares that range and an unpinned minor bump breaks the typert protocol with
+"cannot get property root without inject" — while `cordis-plugin-loader`
+keeps its own 1.x caret range. No lockfile is committed.
 
-Model selection is applied with `agent.model.select()` plus DSH 0.2.2's
+Model selection is applied with `agent.model.select()` plus DSH's
 single-argument `installModelSelection(agentCtx)`, so a model or reasoning
 effort change reaches resumed sessions as well as new ones; the older
 `ModelSelectionRef` rewrite no longer persists on a resumed session.
+
+MCP server configs now pass DSH 0.3's `toolLoading` and
+`catalogDescriptionMaxLength` fields. Both were required additions in 0.3: the
+former is set to `eager` so a headless run registers each server's tools up
+front instead of leaving them behind an on-demand catalog.
 
 ```bash
 pnpm install

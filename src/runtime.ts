@@ -136,13 +136,19 @@ async function listModels(ctx: Context): Promise<RuntimeModelFrame[]> {
   return result.sort((a, b) => a.provider.localeCompare(b.provider) || a.label.localeCompare(b.label))
 }
 
-function mcpConfig(server: McpServerInput, taskCwd: string): McpClient.Config {
+export function mcpConfig(server: McpServerInput, taskCwd: string): McpClient.Config {
   const common = {
     serverName: normalizeMcpServerName(server.name),
     toolCallTimeoutMs: server.tool_call_timeout_ms ?? 60_000,
     closeTimeoutMs: 5_000,
     expandTemplates: false,
     failOnStartupError: true,
+    // DSH 0.3 resolves these two on every server config. `eager` keeps the
+    // pre-0.3 behaviour of registering the server's tools up front; an
+    // on-demand catalog would leave a headless run with no tool to call
+    // until the agent asked for one.
+    toolLoading: 'eager' as const,
+    catalogDescriptionMaxLength: 160,
   }
   if (server.transport === 'stdio') {
     return {

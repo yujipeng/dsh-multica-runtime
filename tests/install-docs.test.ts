@@ -9,7 +9,7 @@ describe('Linux and macOS installation guide', () => {
     const guide = await readFile(resolve(root, 'docs/install-agent-runtime.md'), 'utf8')
 
     for (const required of [
-      '^22.19.0 || >=24.0.0',
+      '^24.22.3 || >=26.13.1',
       'npm install --global @deepseek-ai/dsh@latest',
       'corepack enable pnpm',
       'pnpm install',

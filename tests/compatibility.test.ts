@@ -18,11 +18,6 @@ const dshPackages = [
   '@deepseek-ai/dsh-user-approval',
 ]
 
-const cordisPackages = [
-  '@deepseek-ai/cordis',
-  '@deepseek-ai/cordis-plugin-loader',
-]
-
 // pnpm is the only package manager this repo uses, so pnpm-lock.yaml is the
 // only lockfile name that could reappear here.
 const lockfiles = ['pnpm-lock.yaml']
@@ -41,11 +36,12 @@ describe('DSH dependency compatibility contract', () => {
     expect(inject).toEqual(['cmdlineArgs'])
   })
 
-  // The DSH package family must resolve as one in-step set: a caret range so
-  // patch releases float in, identical in both sections so a local install and
-  // a host install cannot drift apart, and converging on a single range so no
-  // two DSH packages can be mixed across versions.
-  it('keeps every DSH package on one caret range across both dependency sections', async () => {
+  // The DSH package family must resolve as one in-step set. From 0.3.0 the
+  // packages peer-depend on each other at an exact version, so the family no
+  // longer floats on a caret: every entry is the one validated release,
+  // identical in both sections so a local install and a host install cannot
+  // drift apart.
+  it('keeps every DSH package on one exact version across both dependency sections', async () => {
     const manifest = await readManifest()
     const ranges = new Set<string>()
 
@@ -53,7 +49,7 @@ describe('DSH dependency compatibility contract', () => {
       const peer = manifest.peerDependencies[packageName]
       const dev = manifest.devDependencies[packageName]
 
-      expect(peer, `${packageName} peer range`).toMatch(/^\^/)
+      expect(peer, `${packageName} peer range`).toMatch(/^\d+\.\d+\.\d+-rc\.\d+$/)
       expect(dev, `${packageName} dev range`).toBe(peer)
       ranges.add(peer)
     }
@@ -61,22 +57,22 @@ describe('DSH dependency compatibility contract', () => {
     expect([...ranges], 'DSH packages share one version range').toHaveLength(1)
   })
 
-  // Cordis is the one exception to the floating-caret policy. Every DSH 0.2.2
-  // package declares `@deepseek-ai/cordis: ~4.1.0`, and the typert protocol in
-  // that family reads `ctx.root` in a way Cordis 4.2 rejects with "cannot get
-  // property root without inject" — a caret range would float a minor bump in
-  // and break every model/service lookup. Pin the minor, and keep it identical
-  // in both sections so a local and a host install cannot drift apart.
-  it('keeps the Cordis runtime on one tilde range across both dependency sections', async () => {
+  // Cordis stays on a tilde range and the loader on a caret one. The whole
+  // DSH 0.3 family declares `@deepseek-ai/cordis: ~4.2.0`, and the typert
+  // protocol reads `ctx.root` in a way an unpinned minor bump breaks with
+  // "cannot get property root without inject". The loader has its own 1.x
+  // version line, so it cannot share that range. Both are identical in the two
+  // sections so a local and a host install cannot drift apart.
+  it('pins Cordis to one tilde range and the loader to one caret range', async () => {
     const manifest = await readManifest()
-    const ranges = new Set<string>()
 
-    for (const packageName of cordisPackages) {
-      const peer = manifest.peerDependencies[packageName]
-      expect(peer, `${packageName} peer range`).toMatch(/^~/)
-      expect(manifest.devDependencies[packageName], `${packageName} dev range`).toBe(peer)
-      ranges.add(peer)
-    }
+    const cordis = manifest.peerDependencies['@deepseek-ai/cordis']
+    expect(cordis, 'cordis peer range').toMatch(/^~\d+\.\d+\.\d+$/)
+    expect(manifest.devDependencies['@deepseek-ai/cordis'], 'cordis dev range').toBe(cordis)
+
+    const loader = manifest.peerDependencies['@deepseek-ai/cordis-plugin-loader']
+    expect(loader, 'loader peer range').toMatch(/^\^\d+\.\d+\.\d+$/)
+    expect(manifest.devDependencies['@deepseek-ai/cordis-plugin-loader'], 'loader dev range').toBe(loader)
   })
 
   // Dependency locking is deliberately dropped: the runtime tracks the current

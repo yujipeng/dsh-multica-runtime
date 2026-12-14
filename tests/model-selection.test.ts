@@ -8,7 +8,7 @@ import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deep
 import { createUserMessage, LlmAdapter, ReasoningEffortId, type GenerateOptions, type StreamChunk } from '@deepseek-ai/dsh-llm'
 import { SessionId, SessionLogOffset, type SessionEvent, type SessionHeader } from '@deepseek-ai/dsh-session'
 import { describe, expect, it } from 'vitest'
-import { createOrResumeAgent, ResumeRejectedError } from '../src/runtime.js'
+import { createOrResumeAgent, mcpConfig, ResumeRejectedError } from '../src/runtime.js'
 import { resolveSelection } from '../src/model-selection.js'
 import type { ExecuteCommand } from '../src/protocol.js'
 
@@ -335,5 +335,28 @@ describe('resolveSelection', () => {
     } finally {
       await ctx.fiber.dispose()
     }
+  })
+})
+
+describe('MCP server config for DSH 0.3', () => {
+  // DSH 0.3 made `toolLoading` and `catalogDescriptionMaxLength` required on
+  // every server config; omitting either fails typecheck here and, at runtime,
+  // leaves the MCP client unable to mount the server.
+  it('supplies the 0.3 tool-loading fields for both transports', () => {
+    const stdio = mcpConfig({ name: 'fake', transport: 'stdio', command: 'node', args: ['s.mjs'], env: {} }, '/work')
+    expect(stdio).toMatchObject({
+      transport: 'stdio',
+      cwd: '/work',
+      toolLoading: 'eager',
+      catalogDescriptionMaxLength: 160,
+    })
+
+    const http = mcpConfig({ name: 'fake-http', transport: 'streamable-http', url: 'https://example.test/mcp', headers: {} }, '/work')
+    expect(http).toMatchObject({
+      transport: 'streamable-http',
+      url: 'https://example.test/mcp',
+      toolLoading: 'eager',
+      catalogDescriptionMaxLength: 160,
+    })
   })
 })

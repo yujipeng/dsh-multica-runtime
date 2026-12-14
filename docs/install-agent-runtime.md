@@ -6,15 +6,17 @@ Multica daemon 使用这个 profile。默认 DSH 数据目录为 `DSH_HOME=~/.ds
 
 ## 1. 准备 Node.js、npm 和 pnpm
 
-runtime 与 DSH 使用 Node.js `^22.19.0 || >=24.0.0`。先确认版本：
+runtime 与 DSH 0.3 使用 Node.js `^24.22.3 || >=26.13.1`。DSH 0.3 的
+`engines.node` 已把 22.x 和早期 24.x 排除在外，低于该范围的版本会直接拒绝
+加载 profile。先确认版本：
 
 ```sh
 node --version
 npm --version
 ```
 
-若版本不满足要求，请使用 nvm、Homebrew 或发行版包管理器安装 Node.js 22.19+
-或 24+。安装完成后启用 pnpm（Corepack 随 Node.js 提供）：
+若版本不满足要求，请使用 nvm、Homebrew 或发行版包管理器安装 Node.js
+24.22.3+ 或 26.13.1+。安装完成后启用 pnpm（Corepack 随 Node.js 提供）：
 
 ```sh
 corepack enable pnpm
