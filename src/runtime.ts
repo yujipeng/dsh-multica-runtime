@@ -143,10 +143,12 @@ export function mcpConfig(server: McpServerInput, taskCwd: string): McpClient.Co
     closeTimeoutMs: 5_000,
     expandTemplates: false,
     failOnStartupError: true,
-    // DSH 0.3 resolves these two on every server config. `eager` keeps the
-    // pre-0.3 behaviour of registering the server's tools up front; an
-    // on-demand catalog would leave a headless run with no tool to call
-    // until the agent asked for one.
+    // DSH 0.3 made these two required on every server config; 0.2.2 has no
+    // such fields and its Config schema drops unknown keys, so supplying them
+    // unconditionally is what keeps one build valid on both channels.
+    // `eager` matches the pre-0.3 behaviour of registering a server's tools up
+    // front; an on-demand catalog would leave a headless run with no tool to
+    // call until the agent asked for one.
     toolLoading: 'eager' as const,
     catalogDescriptionMaxLength: 160,
   }

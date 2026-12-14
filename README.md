@@ -20,25 +20,65 @@ a versioned JSONL protocol over stdio and composes over
 For a complete Linux/macOS installation walkthrough, see the
 [Linux/macOS installation guide](docs/install-agent-runtime.md).
 
-The DSH packages used by this plugin are public npm packages. This build is
-validated against the DSH `0.3.0-rc.1` channel and declares that in
-`engines.dsh` (`>=0.3.0-rc.1 <0.4.0`); DSH refuses to load the bundle outside
-it. DSH 0.3 peer-depends on its own packages at exact versions, so the
-`@deepseek-ai/dsh-*` entries are pinned to one release rather than floating on
-a caret range. `@deepseek-ai/cordis` stays on `~4.2.0` — the whole 0.3 family
-declares that range and an unpinned minor bump breaks the typert protocol with
-"cannot get property root without inject" — while `cordis-plugin-loader`
-keeps its own 1.x caret range. No lockfile is committed.
+The DSH packages used by this plugin are public npm packages. One build serves
+both the DSH `0.2.2` and `0.3` channels; `engines.dsh` declares
+`>=0.2.2-rc.1 <0.4.0` and DSH refuses to load the bundle outside it. The peers
+span both channels as a single identical range per package so no two DSH
+packages can be mixed across versions, while `devDependencies` pin the one
+release the suite runs against. Both `4.1` and `4.2` Cordis are admitted
+(`>=4.1.0 <4.3.0`) but nothing wider: each channel declares a tilde range and a
+further minor bump breaks the typert protocol with "cannot get property root
+without inject". No lockfile is committed.
+
+Dual support works because the surface the bridge drives is stable across the
+two channels: `AgentSetup(agentCtx, agent)`, `AgentRegistry.create/resume`,
+`agent.model.select()`, and the single-argument `installModelSelection(agentCtx)`
+all match. The one place the channels differ is `McpClient.Config`: 0.3 made
+`toolLoading` and `catalogDescriptionMaxLength` required, while 0.2.2 has no
+such fields and its schema drops unknown keys — so supplying them
+unconditionally is what keeps one build valid on both.
 
 Model selection is applied with `agent.model.select()` plus DSH's
 single-argument `installModelSelection(agentCtx)`, so a model or reasoning
 effort change reaches resumed sessions as well as new ones; the older
 `ModelSelectionRef` rewrite no longer persists on a resumed session.
 
-MCP server configs now pass DSH 0.3's `toolLoading` and
-`catalogDescriptionMaxLength` fields. Both were required additions in 0.3: the
-former is set to `eager` so a headless run registers each server's tools up
-front instead of leaving them behind an on-demand catalog.
+The MCP fields above are set to `eager` and `160`. See
+[Why the bridge is not built on `dsh-headless`](#why-the-bridge-is-not-built-on-dsh-headless).
+
+## Why the bridge is not built on `dsh-headless`
+
+DSH 0.3 ships `@deepseek-ai/dsh-headless`, a one-shot direct-driver bundle that
+at first looks like it could replace this bridge. It cannot carry the Multica
+contract, for reasons visible in its own plugin surface:
+
+- **No MCP injection.** Its `Config` is exactly `task`, `sessionId`, `json`,
+  `permissionMode`, `approvalPolicy` (`grep -i mcp` over its entry point finds
+  nothing), and the `headless-runner` row it inserts has no MCP field. Multica
+  hands the runtime a per-task `mcp_servers` array on the execute frame, so
+  there is no seam to pass it through.
+- **No `--probe` or `--list-models`.** Multica discovers a profile only after
+  `--probe` returns protocol version 1, and builds its model picker from
+  `--list-models`. Neither option exists; its CLI accepts `--json`,
+  `--session-id`, `--permission-mode`, `--approval-policy`, `--add-dir`.
+- **A different wire format.** `--json` emits `{type: session|status|thinking|
+  text|tool_call|tool_result|final}`. The Multica protocol needs `v`,
+  `request_id`, `resumed`, `resume_rejected`, `protocol_version` and
+  `capabilities`, and a `ready` frame at startup. None of those exist.
+- **No cancel channel.** The execute frame may carry a `cancel`; headless has
+  no inbound command surface at all.
+- **Different approval and credential posture.** The bundle disables
+  `credentials`, `authorization` and `deepseek-account`, and drives approvals
+  from `--approval-policy`. This bridge runs headless one-shot approvals per
+  agent scope and forwards a server-minted `mat_` token; those are not
+  expressible through those flags.
+
+The two can still be mounted together — a profile listing `dsh-base`,
+`dsh-headless` and this bundle answers `--probe` correctly on stdout — but
+headless rejects the Multica flags on stderr, so co-mounting gains nothing and
+adds a second CLI parser. Keeping the bridge is the correct call until
+`dsh-headless` grows MCP injection, a cancel channel, and a protocol-versioned
+handshake.
 
 ```bash
 pnpm install
