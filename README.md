@@ -33,52 +33,17 @@ without inject". No lockfile is committed.
 Dual support works because the surface the bridge drives is stable across the
 two channels: `AgentSetup(agentCtx, agent)`, `AgentRegistry.create/resume`,
 `agent.model.select()`, and the single-argument `installModelSelection(agentCtx)`
-all match. The one place the channels differ is `McpClient.Config`: 0.3 made
+all match, so a model or reasoning-effort change reaches a resumed Session as
+well as a new one — the older `ModelSelectionRef` rewrite stopped persisting on
+resume. The one place the channels differ is `McpClient.Config`: 0.3 made
 `toolLoading` and `catalogDescriptionMaxLength` required, while 0.2.2 has no
-such fields and its schema drops unknown keys — so supplying them
-unconditionally is what keeps one build valid on both.
+such fields and its schema drops unknown keys, so supplying them
+unconditionally is what keeps one build valid on both. They are set to `eager`
+and `160`.
 
-Model selection is applied with `agent.model.select()` plus DSH's
-single-argument `installModelSelection(agentCtx)`, so a model or reasoning
-effort change reaches resumed sessions as well as new ones; the older
-`ModelSelectionRef` rewrite no longer persists on a resumed session.
-
-The MCP fields above are set to `eager` and `160`. See
+DSH 0.3 also ships a one-shot `dsh-headless` bundle that looks like a
+replacement for this bridge. It is not one — see
 [Why the bridge is not built on `dsh-headless`](#why-the-bridge-is-not-built-on-dsh-headless).
-
-## Why the bridge is not built on `dsh-headless`
-
-DSH 0.3 ships `@deepseek-ai/dsh-headless`, a one-shot direct-driver bundle that
-at first looks like it could replace this bridge. It cannot carry the Multica
-contract, for reasons visible in its own plugin surface:
-
-- **No MCP injection.** Its `Config` is exactly `task`, `sessionId`, `json`,
-  `permissionMode`, `approvalPolicy` (`grep -i mcp` over its entry point finds
-  nothing), and the `headless-runner` row it inserts has no MCP field. Multica
-  hands the runtime a per-task `mcp_servers` array on the execute frame, so
-  there is no seam to pass it through.
-- **No `--probe` or `--list-models`.** Multica discovers a profile only after
-  `--probe` returns protocol version 1, and builds its model picker from
-  `--list-models`. Neither option exists; its CLI accepts `--json`,
-  `--session-id`, `--permission-mode`, `--approval-policy`, `--add-dir`.
-- **A different wire format.** `--json` emits `{type: session|status|thinking|
-  text|tool_call|tool_result|final}`. The Multica protocol needs `v`,
-  `request_id`, `resumed`, `resume_rejected`, `protocol_version` and
-  `capabilities`, and a `ready` frame at startup. None of those exist.
-- **No cancel channel.** The execute frame may carry a `cancel`; headless has
-  no inbound command surface at all.
-- **Different approval and credential posture.** The bundle disables
-  `credentials`, `authorization` and `deepseek-account`, and drives approvals
-  from `--approval-policy`. This bridge runs headless one-shot approvals per
-  agent scope and forwards a server-minted `mat_` token; those are not
-  expressible through those flags.
-
-The two can still be mounted together — a profile listing `dsh-base`,
-`dsh-headless` and this bundle answers `--probe` correctly on stdout — but
-headless rejects the Multica flags on stderr, so co-mounting gains nothing and
-adds a second CLI parser. Keeping the bridge is the correct call until
-`dsh-headless` grows MCP injection, a cancel channel, and a protocol-versioned
-handshake.
 
 ```bash
 pnpm install
@@ -138,9 +103,12 @@ names, comma-separated:
 FORWARD_ENV_NAMES=WEKNORA_API_KEY
 ```
 
-The control variable name must not start with `MULTICA_` or `DSH_`: the Multica
-daemon drops `MULTICA_`-prefixed custom env, and DSH reserves the `DSH_`
-namespace for its own use.
+That constraint applies to the control variable's own name, not to the entries
+you list inside it: the daemon drops `MULTICA_`-prefixed custom env and DSH
+reserves the `DSH_` namespace, which is why the control key is
+`FORWARD_ENV_NAMES` rather than one of those. Entries are forwarded by the
+exemption the runtime installs, so listing a name that the daemon never
+delivers simply has no effect.
 
 Entries are trimmed and deduplicated. List only the credential-shaped names the
 agent actually needs:
@@ -155,3 +123,37 @@ development launcher, but neither belongs in source control.
 
 `DEEPSEEK_API_KEY` is read by DSH's credential provider at process runtime. It
 must not be stored in this repository.
+
+## Why the bridge is not built on `dsh-headless`
+
+DSH 0.3 ships `@deepseek-ai/dsh-headless`, a one-shot direct-driver bundle that
+at first looks like it could replace this bridge. It cannot carry the Multica
+contract, for reasons visible in its own plugin surface:
+
+- **No MCP injection.** Its `Config` is exactly `task`, `sessionId`, `json`,
+  `permissionMode`, `approvalPolicy` (`grep -i mcp` over its entry point finds
+  nothing), and the `headless-runner` row it inserts has no MCP field. Multica
+  hands the runtime a per-task `mcp_servers` array on the execute frame, so
+  there is no seam to pass it through.
+- **No `--probe` or `--list-models`.** Multica discovers a profile only after
+  `--probe` returns protocol version 1, and builds its model picker from
+  `--list-models`. Neither option exists; its CLI accepts `--json`,
+  `--session-id`, `--permission-mode`, `--approval-policy`, `--add-dir`.
+- **A different wire format.** `--json` emits `{type: session|status|thinking|
+  text|tool_call|tool_result|final}`. The Multica protocol needs `v`,
+  `request_id`, `resumed`, `resume_rejected`, `protocol_version` and
+  `capabilities`, and a `ready` frame at startup. None of those exist.
+- **No cancel channel.** The execute frame may carry a `cancel`; headless has
+  no inbound command surface at all.
+- **Different approval and credential posture.** The bundle disables
+  `credentials`, `authorization` and `deepseek-account`, and drives approvals
+  from `--approval-policy`. This bridge runs headless one-shot approvals per
+  agent scope and forwards a server-minted `mat_` token; those are not
+  expressible through those flags.
+
+The two can still be mounted together — a profile listing `dsh-base`,
+`dsh-headless` and this bundle answers `--probe` correctly on stdout — but
+headless rejects the Multica flags on stderr, so co-mounting gains nothing and
+adds a second CLI parser. Keeping the bridge is the correct call until
+`dsh-headless` grows MCP injection, a cancel channel, and a protocol-versioned
+handshake.

@@ -6,9 +6,10 @@ Multica daemon 使用这个 profile。默认 DSH 数据目录为 `DSH_HOME=~/.ds
 
 ## 1. 准备 Node.js、npm 和 pnpm
 
-runtime 与 DSH 0.3 使用 Node.js `^24.22.3 || >=26.13.1`。DSH 0.3 的
-`engines.node` 已把 22.x 和早期 24.x 排除在外，低于该范围的版本会直接拒绝
-加载 profile。先确认版本：
+runtime 支持 DSH 0.2.2 与 0.3 两条通道，其 `engines.node` 为
+`^24.9.0 || >=26.13.1`，低于该范围的版本会直接拒绝加载 profile。注意 DSH
+0.3 的启动器自身要求更严（`^24.22.3 || >=26.13.1`），所以若计划跑 0.3 通道，
+请直接按 0.3 的要求装。先确认版本：
 
 ```sh
 node --version
