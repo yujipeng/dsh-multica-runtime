@@ -1,0 +1,117 @@
+# agent-weekly-update.sh 升级失败修复建议
+
+> 生成日期：2026-12-14
+> 分析对象：`~/.local/bin/agent-weekly-update.sh` 于 2026-12-14 10:55 一轮运行的日志
+> 状态：**B 方案（脚本修改）已于 2026-12-14 执行完毕并通过验证**；A 方案（手动修复）未执行，当前运行环境仍处于脱节状态，需手动跑一次脚本或等待下次 crontab 触发恢复。
+
+## 一、结论速览
+
+本轮 3 个失败步骤，主因是 **dsh 版本频道错位**：脚本用 `@next` 把 dsh CLI 升到 `0.3.0-rc.1`，而本地插件 `~/dsh-multica-runtime` 的 peer 依赖仍是 `^0.2.0-rc.1`，导致插件注册被拒、`--list-models` 连锁失败。
+
+| 失败步骤 | 根因 | 修复 |
+|---|---|---|
+| `reasonix update` 失败 | reasonix 是 npm 全局包，`reasonix update` 检测到由包管理器安装，拒绝自更新 | ✅ 已改为 `npm install -g reasonix@latest` |
+| `dsh plugin add` 失败 | 全局 dsh `0.3.0-rc.1` 与插件 peer `^0.2.0-rc.1` 不兼容 | ✅ 已改为「跟随插件 peer 范围」安装 |
+| `--list-models` 失败 | 上一步插件未装上，连锁失败 | ✅ 随上一步修复 |
+
+另有两处被忽略的隐患（warning，非本轮直接失败原因）：
+
+- `EBADENGINE`：dsh `0.3.0-rc.1` 要求 node `^24.22.3 || >=26.13.1`，当前系统 node 是 `v24.22.1`（跟随插件降到 0.2.x 频道后自动消失，0.2.x 仅要求 `>=24.9.0`）。
+- `install-scripts`：npm 11 默认拦截 install scripts，`koffi` / `node-pty` 等原生模块的编译脚本未执行 → ✅ 已加 `--allow-scripts`。
+
+## 二、关键实测数据
+
+```text
+@deepseek-ai/dsh 的 dist-tags：
+  latest = 0.2.2-rc.5      ← 0.2.x 频道（与插件匹配）
+  next   = 0.3.0-rc.1      ← 脚本原先安装的版本（与插件脱节）
+  alpha  = 0.3.0-alpha.1
+
+0.2.2-rc.5 的 engines：    node >= 24.9.0        （当前 24.22.1 满足 ✓）
+0.3.0-rc.1 的 engines：    ^24.22.3 || >=26.13.1 （当前 24.22.1 不满足 ✗）
+
+插件 ~/dsh-multica-runtime 的 peerDependencies：
+  "@deepseek-ai/dsh-agent": "^0.2.0-rc.1"  等 8 项，全部为 ^0.2.0-rc.1（0.2.x 频道）
+
+插件上游仓库（yujipeng/dsh-multica-runtime）最新提交：
+  "chore: track dsh 0.2.0-rc.1 channel"    ← 尚未跟上 0.3 频道
+```
+
+结论：`@next` 已前移到 `0.3.0-rc.1`，而插件仍停留在 `0.2.x` 频道，二者脱节。脚本第 99–102 行“用 `@next` 避免混合依赖树”的注释是 2026-09-23 的旧结论；现在恰恰相反，`@latest`（`0.2.2-rc.5`）才与插件匹配，且不触发 `EBADENGINE`。
+
+## 三、已执行的 B 方案（脚本修改）
+
+### 1. reasonix 段
+
+`reasonix update` → `npm install -g reasonix@latest`（按其自带提示）。
+
+### 2. dsh 段：跟随插件 peer 范围 + allow-scripts
+
+不再硬编码 `@latest` / `@next`，而是**让 dsh CLI 版本跟随插件仓库声明的频道**：
+
+```bash
+DSH_MULTICA_RUNTIME="$HOME/dsh-multica-runtime"
+DSH_RANGE="$(node -p "require('$DSH_MULTICA_RUNTIME/package.json').peerDependencies['@deepseek-ai/dsh-agent']" 2>/dev/null || true)"
+[ -n "$DSH_RANGE" ] || DSH_RANGE="latest"
+DSH_ALLOW_SCRIPTS="@deepseek-ai/dsh-subprocess-local,koffi,node-pty,protobufjs"
+
+npm install -g "@deepseek-ai/dsh@$DSH_RANGE" --allow-scripts="$DSH_ALLOW_SCRIPTS"
+```
+
+- 安装目标取插件 peer 的 caret 范围（当前 `^0.2.0-rc.1`），读不到时兜底 `latest`；
+- `--allow-scripts` 放行 `koffi` / `node-pty` 等原生模块的编译脚本；
+- 重写了那段过时的 `@next` 教训注释。
+
+> 前提：dsh CLI 与 `dsh-agent` 子包同版本号。当前 registry 上确实是同频道同号，该前提成立。
+
+### 3. 5b 段：版本匹配自检（兜底）
+
+在 `dsh plugin add` 前校验全局 dsh 与插件 peer 的 `major.minor` 频道是否一致，不一致则告警并跳过注册，避免盲目 `add` 后报错：
+
+```bash
+if printf '%s' "$DSH_RANGE" | grep -qE '^\^?[0-9]+\.[0-9]+'; then
+    peer_channel="$(printf '%s' "$DSH_RANGE" | sed -E 's/^\^?([0-9]+\.[0-9]+)\..*/\1/')"
+    cli_channel="$(dsh --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1 | cut -d. -f1-2)"
+    if [ -n "$cli_channel" ] && [ "$peer_channel" != "$cli_channel" ]; then
+        # 告警 + failures++，并跳过注册
+    fi
+fi
+```
+
+> 注意：比较的是 `major.minor` 而非仅 `major`。0.x 系列的兼容分界在 minor，只比 major 会漏检 `0.2` vs `0.3` 这种脱节（初版实测发现此问题，已修正并复验）。
+
+### 4. 未执行：清理 npmrc 的 `python=` 配置
+
+与本次失败无关，且改动全局 npm 配置，**留待用户自行决定**。
+
+## 四、执行验证结果
+
+| 检查项 | 结果 |
+|---|---|
+| `bash -n` 语法校验 | ✅ SYNTAX OK |
+| `DSH_RANGE` 提取（从插件 peer 读） | ✅ `^0.2.0-rc.1` |
+| 自检频道提取 | ✅ peer=`0.2` / 全局=`0.3`，能正确判不一致 |
+
+## 五、待办：A 方案（手动把运行环境拉回可用）
+
+脚本已改好，但当前运行环境仍是脱节状态（全局 dsh 仍为 `0.3.0-rc.1`、插件未注册）。任选其一：
+
+1. 直接跑一遍脚本：
+   ```bash
+   ~/.local/bin/agent-weekly-update.sh
+   ```
+2. 或手动执行以下步骤：
+   ```bash
+   npm install -g "@deepseek-ai/dsh@latest" \
+     --allow-scripts=@deepseek-ai/dsh-subprocess-local,koffi,node-pty,protobufjs
+   cd ~/dsh-multica-runtime && pnpm install --no-lockfile && pnpm check
+   dsh plugin --profile multica add /home/tcxy/dsh-multica-runtime
+   dsh --profile multica --list-models
+   npm install -g reasonix@latest
+   ~/.local/bin/multica daemon restart
+   ```
+
+## 六、不推荐的方向
+
+- `dsh plugin --profile multica allow-version ... --accept-risk`：官方明确警告可能崩溃或丢数据，且 0.2 插件跑在 0.3 runtime 上 API 已变，风险高，不建议写入自动脚本。
+- 等插件上游仓库跟上 `0.3.0-rc.1` 再升级：当前上游最新仍是 `0.2.0-rc.1`，短期无解；在此之前应保持 dsh 停留在 0.2.x 频道。

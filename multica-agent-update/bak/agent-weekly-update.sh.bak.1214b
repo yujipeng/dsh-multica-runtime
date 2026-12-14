@@ -1,0 +1,1671 @@
+#!/usr/bin/env bash
+# agent-weekly-update.sh — 定时升级本地 agent 工具链（macOS / Linux，不兼容 Windows）
+#
+# 覆盖：
+#   reasonix / codex / claude / dsh   npm 全局安装（默认装到 ~/.local，已装则原地）
+#   dsh-multica-runtime               目录解析、按需安装构建、注册、冒烟
+#   multica                           CLI 安装/升级 + self-host 配置 + daemon 状态/启停
+#
+# 约定：
+#   - 日志写 ~/.local/state/weekly-update.log，同时输出到终端
+#   - 单步失败只计数，不中断后续步骤；末尾有失败则 exit 1
+#   - 代理默认不用；网络步骤直连失败且本机代理可达时，带代理重试一次
+#   - daemon 相关命令一律剔除代理变量，避免长驻进程继承（2026-09-23 教训）
+#
+# 调度：
+#   30 2 * * * /usr/bin/env bash /path/to/agent-weekly-update.sh
+#
+# 用法：
+#   bash agent-weekly-update.sh [--dry-run] [--only reasonix,codex,claude,dsh,runtime,multica]
+#                              [--force-rebuild] [--help]
+#
+# 环境变量：
+#   PROXY_HTTP / PROXY_SOCKS   默认 http://127.0.0.1:7890 / socks5://127.0.0.1:7891
+#   DSH_MULTICA_RUNTIME        插件目录，优先级最高
+#   MULTICA_PROFILE            默认 multica
+#
+# 兼容性说明：
+#   - 按 bash 3.2 编写（macOS 自带版本）：不使用关联数组、mapfile、${var,,}
+#   - macOS 无 timeout 命令时自动降级为「后台 + 定时 kill」，超时返回 124
+#   - 超时降级模式下命令输出在结束后统一显示（有 timeout/gtimeout 时实时）
+
+set -u
+
+# >>> AWU_RESOLVER_BEGIN（由 node tools/embed-resolver.mjs 生成，勿手改）
+
+awu_write_resolver() {
+    local dest="$1"
+    mkdir -p "$(dirname "$dest")" 2>/dev/null || return 1
+    # 每次覆盖写：只写一次会在脚本升级后继续复用旧解析器，
+    # 使新逻辑（如回滚方向）被静默忽略。13KB 的写入可忽略不计。
+    cat >"$dest" <<'AWU_RESOLVER_EOF'
+'use strict'
+// DSH 版本解析器（无第三方依赖）。
+//
+// 存在的意义：npm 解析 semver 范围时会排除预发布版，
+// `>=0.2.2-rc.1 <0.4.0` 只命中 0.2.2-rc.x；而 DSH 自己判定插件兼容性时用的是
+// semver.satisfies(range, { includePrerelease: true })，0.3.0-rc.1 是合格的。
+// 两边语义不一致，所以「跟随插件 peer 范围装 dsh」永远不会升到 0.3。
+// 这里先把候选版本枚举出来，再按 DSH 的语义筛选，绝不能把这个范围直接交给 npm。
+
+const { createRequire } = require('node:module')
+const fs = require('node:fs')
+const crypto = require('node:crypto')
+
+// 内容指纹：单文件部署时用于缓存文件名，保证脚本更新后不会继续用旧副本。
+// （踩过：缓存里留着旧解析器，新脚本的回滚参数被静默忽略。）
+const RESOLVER_REVISION = crypto
+  .createHash('sha256')
+  .update(fs.readFileSync(__filename, 'utf8'))
+  .digest('hex')
+  .slice(0, 12)
+
+function loadSemver() {
+  if (process.env.AWU_FORCE_FALLBACK === '1') return null
+  const candidates = [
+    process.env.AWU_SEMVER_ROOT,
+    '/opt/homebrew/lib/node_modules/npm',
+    '/usr/local/lib/node_modules/npm',
+    '/usr/lib/node_modules/npm',
+  ].filter(Boolean)
+  for (const root of candidates) {
+    try {
+      return createRequire(root + '/').require('semver')
+    } catch {
+      // 换下一个位置
+    }
+  }
+  return null
+}
+
+const SEMVER = loadSemver()
+
+// ---------------------------------------------------------------------------
+// 内置 semver 实现：与 node-semver 的 includePrerelease 语义逐位对齐
+// （已用 2000+ 组真实版本/范围做过差分验证，见测试）
+// ---------------------------------------------------------------------------
+
+function parse(v) {
+  const m = /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/.exec(String(v).trim())
+  if (!m) return null
+  return { major: +m[1], minor: +m[2], patch: +m[3], pre: m[4] ? m[4].split('.') : [] }
+}
+
+function comparePre(a, b) {
+  if (a.length === 0 && b.length === 0) return 0
+  if (a.length === 0) return 1
+  if (b.length === 0) return -1
+  for (let i = 0; i < Math.max(a.length, b.length); i += 1) {
+    const x = a[i]
+    const y = b[i]
+    if (x === undefined) return -1
+    if (y === undefined) return 1
+    const xn = /^\d+$/.test(x)
+    const yn = /^\d+$/.test(y)
+    if (xn && yn) {
+      if (+x !== +y) return +x < +y ? -1 : 1
+      continue
+    }
+    if (xn) return -1
+    if (yn) return 1
+    if (x !== y) return x < y ? -1 : 1
+  }
+  return 0
+}
+
+function compare(a, b) {
+  const pa = parse(a)
+  const pb = parse(b)
+  if (!pa || !pb) throw new Error(`invalid version: ${!pa ? a : b}`)
+  for (const k of ['major', 'minor', 'patch']) if (pa[k] !== pb[k]) return pa[k] < pb[k] ? -1 : 1
+  return comparePre(pa.pre, pb.pre)
+}
+
+function str(p) {
+  return `${p.major}.${p.minor}.${p.patch}${p.pre.length ? '-' + p.pre.join('.') : ''}`
+}
+
+const isX = (s) => s === undefined || s === '' || s === '*' || s === 'x' || s === 'X'
+const M = (major, minor, patch, pre) => ({ major, minor, patch, pre: pre || [] })
+
+// 解析可能省略段位的版本号：1 / 1.2 / 1.2.3 / 1.2.3-rc.1 / 1.2.x
+function parsePartial(text) {
+  const m = /^v?(\d+|[xX*])(?:\.(\d+|[xX*]))?(?:\.(\d+|[xX*]))?(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/.exec(String(text).trim())
+  if (!m) return null
+  const [, a, b, c, pre] = m
+  return {
+    major: isX(a) ? undefined : +a,
+    minor: isX(b) ? undefined : +b,
+    patch: isX(c) ? undefined : +c,
+    pre: pre ? pre.split('.') : [],
+    hasPre: pre !== undefined,
+  }
+}
+
+// 段位缺失时下界补 -0（node-semver：>=1.2 等价于 >=1.2.0-0）
+function lowerBound(p) {
+  const missing = p.minor === undefined || p.patch === undefined
+  return M(p.major || 0, p.minor || 0, p.patch || 0, p.hasPre ? p.pre : missing ? ['0'] : [])
+}
+
+// 段位缺失时上界是「下一段」再加 -0
+function nextBoundary(p, part) {
+  if (part === 'major') return M((p.major || 0) + 1, 0, 0, ['0'])
+  if (part === 'minor') return M(p.major || 0, (p.minor || 0) + 1, 0, ['0'])
+  return M(p.major || 0, p.minor || 0, (p.patch || 0) + 1, ['0'])
+}
+
+function comparators(token) {
+  const m = /^(>=|<=|>|<|=|\^|~>|~)?\s*(.*)$/.exec(token)
+  const op = m[1] || ''
+  const p = parsePartial(m[2])
+  if (!p) throw new Error(`unsupported range token: ${token}`)
+  if (p.major === undefined) return [] // * / x -> 无约束
+  const lo = lowerBound(p)
+  const patchMissing = p.patch === undefined
+  const minorMissing = p.minor === undefined
+  const wildcardUpper = () => {
+    if (minorMissing) return nextBoundary(p, 'major')
+    if (patchMissing) return nextBoundary(p, 'minor')
+    return null
+  }
+  switch (op) {
+    case '':
+    case '=': {
+      const hi = wildcardUpper()
+      return hi
+        ? [{ op: '>=', ver: str(lo) }, { op: '<', ver: str(hi) }]
+        : [{ op: '=', ver: str(lo) }]
+    }
+    case '>': {
+      // `>1.2` 展开成 `>=1.3.0-0`；`>1.2.3`（含预发布）保持严格大于
+      const hi = wildcardUpper()
+      return hi ? [{ op: '>=', ver: str(hi) }] : [{ op: '>', ver: str(lo) }]
+    }
+    case '>=':
+      return [{ op: '>=', ver: str(lo) }]
+    case '<':
+      return [{ op: '<', ver: str(lo) }]
+    case '<=': {
+      const hi = wildcardUpper()
+      return [{ op: '<', ver: str(hi || lo) }].map((c) => (hi ? c : { op: '<=', ver: str(lo) }))
+    }
+    case '^': {
+      let hi
+      if (minorMissing || p.major !== 0) hi = nextBoundary(p, 'major')
+      else if (patchMissing) hi = nextBoundary(p, 'minor')
+      else if (p.minor !== 0) hi = nextBoundary(p, 'minor')
+      else hi = nextBoundary(p, 'patch')
+      return [{ op: '>=', ver: str(lo) }, { op: '<', ver: str(hi) }]
+    }
+    case '~':
+    case '~>': {
+      const hi = minorMissing ? nextBoundary(p, 'major') : nextBoundary(p, 'minor')
+      return [{ op: '>=', ver: str(lo) }, { op: '<', ver: str(hi) }]
+    }
+    default:
+      throw new Error(`unsupported operator: ${op}`)
+  }
+}
+
+function test(version, op, ver) {
+  const c = compare(version, ver)
+  switch (op) {
+    case '=': return c === 0
+    case '>': return c > 0
+    case '>=': return c >= 0
+    case '<': return c < 0
+    case '<=': return c <= 0
+    default: throw new Error(`bad op ${op}`)
+  }
+}
+
+function satisfiesFallback(version, range) {
+  if (!parse(version)) return false
+  for (const group of String(range).split('||')) {
+    const text = group.trim()
+    if (text === '') continue
+    let comps = []
+    let ok = true
+    const hyphen = /^(\S+)\s+-\s+(\S+)$/.exec(text)
+    if (hyphen) {
+      const lo = parsePartial(hyphen[1])
+      const hi = parsePartial(hyphen[2])
+      if (!lo || !hi) throw new Error(`invalid hyphen range: ${text}`)
+      if (lo.major !== undefined) comps.push({ op: '>=', ver: str(lowerBound(lo)) })
+      if (hi.major !== undefined) {
+        comps.push(
+          hi.patch === undefined
+            ? { op: '<', ver: str(hi.minor === undefined ? nextBoundary(hi, 'major') : nextBoundary(hi, 'minor')) }
+            : { op: '<=', ver: str(lowerBound(hi)) },
+        )
+      }
+    } else {
+      for (const token of text.replace(/(>=|<=|>|<|=|\^|~)\s+/g, '$1').split(/\s+/).filter(Boolean)) {
+        comps.push(...comparators(token))
+      }
+    }
+    for (const c of comps) {
+      if (!test(version, c.op, c.ver)) {
+        ok = false
+        break
+      }
+    }
+    if (ok) return true
+  }
+  return false
+}
+
+// ---------------------------------------------------------------------------
+
+const OPTS = { includePrerelease: true }
+
+function satisfies(version, range) {
+  if (!parse(version)) return false
+  if (SEMVER) return SEMVER.satisfies(version, range, OPTS)
+  return satisfiesFallback(version, range)
+}
+
+function compareVersions(a, b) {
+  if (SEMVER) return SEMVER.compare(a, b)
+  return compare(a, b)
+}
+
+function sortDesc(list) {
+  return [...list].sort((a, b) => compareVersions(b, a))
+}
+
+function readJson(file, fallback) {
+  try {
+    return JSON.parse(fs.readFileSync(file, 'utf8'))
+  } catch {
+    return fallback
+  }
+}
+
+function writeJson(file, value) {
+  fs.writeFileSync(file, JSON.stringify(value))
+}
+
+// 插件约束：engines.dsh 单独生效（与 DSH 的判定顺序一致），否则取全部 dsh-* peer。
+// 返回 '' 表示插件没有可用的声明（交给最新版兜底）。
+function pluginRange(manifest) {
+  if (!manifest || typeof manifest !== 'object') return ''
+  const engines = manifest.engines && typeof manifest.engines === 'object' ? manifest.engines : {}
+  if (typeof engines.dsh === 'string' && engines.dsh.trim()) return engines.dsh.trim()
+  const peers = manifest.peerDependencies && typeof manifest.peerDependencies === 'object' ? manifest.peerDependencies : {}
+  const ranges = []
+  for (const key of Object.keys(peers)) {
+    if (key !== '@deepseek-ai/dsh' && !key.startsWith('@deepseek-ai/dsh-')) continue
+    const r = peers[key]
+    if (['workspace:^', 'workspace:~', 'workspace:*'].includes(r)) return ''
+    if (typeof r === 'string' && r.trim()) ranges.push(r.trim())
+  }
+  if (ranges.length === 0) return ''
+  // 与 DSH 一致：每个 dsh-* peer 都必须成立
+  return ranges.join(' ')
+}
+
+// 与本机 node 版本比对。未声明 engines.node 视为不拦（npm 也不会拦）。
+function nodeAdmits(nodeVersion, engines) {
+  const range = engines && typeof engines === 'object' ? engines.node : undefined
+  if (typeof range !== 'string' || !range.trim()) return true
+  return satisfies(nodeVersion, range.trim())
+}
+
+// 从 registry 的 packument 抽出需要的字段：
+//   <versionsFile> = ["0.2.2-rc.5", ...]   <enginesFile> = {"0.3.0-rc.1":{"node":"..."}}
+function cmdFromPackument(packumentPath, versionsPath, enginesPath) {
+  const doc = readJson(packumentPath, null)
+  if (!doc || typeof doc !== 'object') return 2
+  const table = doc.versions && typeof doc.versions === 'object' ? doc.versions : {}
+  const versions = Object.keys(table).filter((v) => parse(v))
+  const engines = {}
+  for (const v of versions) {
+    const e = table[v] && table[v].engines
+    if (e && typeof e === 'object' && typeof e.node === 'string') engines[v] = { node: e.node }
+  }
+  writeJson(versionsPath, versions)
+  writeJson(enginesPath, engines)
+  const latest = doc['dist-tags'] && doc['dist-tags'].latest
+  process.stdout.write(typeof latest === 'string' ? latest : '')
+  return 0
+}
+
+// 版本稳定性分层：正式版 > rc > beta > alpha > 其它预发布。
+// 为什么不能只按 semver 大小排：0.2.3-alpha.4 > 0.2.2-rc.5，但 alpha 是更不稳定的
+// 早期预览，自动升级脚本把生产机从 rc 拖到 alpha 是错的。
+function tier(version) {
+  const p = parse(version)
+  if (!p) return 9
+  if (p.pre.length === 0) return 0
+  const head = p.pre[0]
+  if (head === 'rc') return 1
+  if (head === 'beta') return 2
+  if (head === 'alpha') return 3
+  return 4
+}
+
+// 按「先稳定层、再版本号」排序（高优先在前）
+function sortByPreference(list) {
+  return [...list].sort((a, b) => {
+    const ta = tier(a)
+    const tb = tier(b)
+    if (ta !== tb) return ta - tb
+    return compareVersions(b, a)
+  })
+}
+
+// 选出要安装的 dsh 版本。
+//   range  插件声明的 dsh 范围（'' 表示没有声明 -> 跟随 latest 标签）
+//   latest dist-tags.latest（range 为空时作为上界，避免越到更新的频道）
+//   skip   逗号分隔的排除列表
+//   below  只接受严格低于此版本（回滚用：绝不「回滚」到更新的预发布版）
+// 输出：PICK <v> / NONE
+function cmdPick(versionsPath, enginesPath, nodeVersion, range, latest, skip, below) {
+  const all = readJson(versionsPath, [])
+  const engines = readJson(enginesPath, {})
+  if (!Array.isArray(all) || all.length === 0) {
+    process.stdout.write('NONE')
+    return
+  }
+  const excluded = new Set(String(skip || '').split(',').map((s) => s.trim()).filter(Boolean))
+  const admits = (v) => {
+    if (typeof v !== 'string' || !parse(v) || excluded.has(v)) return false
+    // 回滚只往低版本走：装 0.3.0-rc.1 失败时不能「回滚」到更新的 0.3.0-rc.2，
+    // 那是未经本机验证的前瞻版本，比失败本身更危险。
+    if (below) {
+      try {
+        if (compareVersions(v, below) >= 0) return false
+      } catch {
+        return false
+      }
+    }
+    if (range) {
+      let ok = false
+      try {
+        ok = satisfies(v, range)
+      } catch {
+        ok = false
+      }
+      if (!ok) return false
+    } else if (latest && compareVersions(v, latest) > 0) {
+      return false
+    }
+    const e = engines[v]
+    return e === undefined ? true : nodeAdmits(nodeVersion, e)
+  }
+
+  const candidates = all.filter(admits)
+  if (candidates.length === 0) {
+    process.stdout.write('NONE')
+    return
+  }
+  // 首次安装：优先维护者的 latest 标签（官方认可的当前通道），
+  // 它被拒绝时再按稳定性分层往下找。
+  if (!below && latest && candidates.includes(latest)) {
+    process.stdout.write('PICK ' + latest)
+    return
+  }
+  const [best] = sortByPreference(candidates)
+  process.stdout.write('PICK ' + best)
+}
+
+function cmdSat(version, range) {
+  let ok = false
+  try {
+    ok = satisfies(version, range)
+  } catch {
+    ok = false
+  }
+  process.stdout.write(ok ? 'yes' : 'no')
+}
+
+module.exports = {
+  satisfies,
+  compareVersions,
+  sortDesc,
+  pluginRange,
+  nodeAdmits,
+  readJson,
+  parse,
+  satisfiesFallback,
+  tier,
+  sortByPreference,
+}
+
+if (require.main === module) {
+  const [cmd, ...rest] = process.argv.slice(2)
+  let code = 0
+  try {
+    if (cmd === 'range') process.stdout.write(pluginRange(readJson(rest[0], null)))
+    else if (cmd === 'pick') cmdPick(rest[0], rest[1], rest[2], rest[3] || '', rest[4] || '', rest[5] || '', rest[6] || '')
+    else if (cmd === 'packument') code = cmdFromPackument(rest[0], rest[1], rest[2])
+    else if (cmd === 'sat') cmdSat(rest[0], rest[1] || '')
+    else {
+      process.stderr.write(`unknown command: ${cmd}\n`)
+      code = 2
+    }
+  } catch (err) {
+    process.stderr.write(`resolver: ${err && err.message ? err.message : err}\n`)
+    code = 3
+  }
+  process.exitCode = code
+}
+AWU_RESOLVER_EOF
+}
+# <<< AWU_RESOLVER_END
+
+
+IS_WIN=0
+HOME_DIR="${HOME:-}"
+LOCAL_PREFIX="$HOME_DIR/.local"
+LOCAL_BIN="$LOCAL_PREFIX/bin"
+LOG_DIR="$LOCAL_PREFIX/state"
+LOG_FILE="$LOG_DIR/weekly-update.log"
+
+NPM_REGISTRY="https://registry.npmmirror.com/"
+PROXY_HTTP="${PROXY_HTTP:-http://127.0.0.1:7890}"
+PROXY_SOCKS="${PROXY_SOCKS:-http://127.0.0.1:7891}"
+MULTICA_PROFILE="${MULTICA_PROFILE:-multica}"
+MULTICA_SERVER_URL="https://mica.os-uat.tcredit.com"
+MULTICA_INSTALL_SH="https://raw.githubusercontent.com/multica-ai/multica/main/scripts/install.sh"
+RUNTIME_REPO="https://github.com/yujipeng/dsh-multica-runtime"
+
+# dsh 频道与插件版本策略（2026-12 重写，旧 @latest/@next 硬编码已作废）
+#
+# 背景：本地插件 ~/dsh-multica-runtime 从 0.2.2 起改为「一个 build 同时支持
+# dsh 0.2.2 与 0.3 两条通道」，其 engines.dsh 为 ">=0.2.2-rc.1 <0.4.0"。
+# 这一条范围里藏着两个必须绕开的坑：
+#   1) DSH 判定插件兼容用的是 semver includePrerelease，0.3.0-rc.1 是合格的；
+#      但 npm 解析同一范围时会排除预发布版，只会命中 0.2.2-rc.x。
+#      所以「把插件 peer 范围直接交给 npm install」永远升不到 0.3。
+#   2) 不同 dsh 版本对 node 的要求不同：0.3.0-rc.1 要求 node ^24.22.3 || >=26.13.1
+#      （0.2.2-rc.5 只需 >=24.9.0）。机器 node 不够新时不能硬上 0.3。
+#
+# 因此不再硬编码频道，而是：拉一次 registry packument → 按插件 engines.dsh 筛
+# （includePrerelease 语义）→ 剔除本机 node 不满足 engines.node 的版本 →
+# 优先 dist-tags.latest，否则按稳定性分层（正式 > rc > beta > alpha）取最高。
+# 安装或冒烟失败时自动回滚到次优版本，避免把机器留在不可用状态。
+#
+# 可用环境变量覆盖（一般不需要）：
+#   DSH_VERSION_TAG=latest|next|alpha   直接跟随某个 dist-tag
+#   DSH_VERSION=0.3.0-rc.1              钉死某个确切版本
+#   DSH_NPM_PACKAGE=@deepseek-ai/dsh    换包名（测试用）
+DSH_NPM_PACKAGE="${DSH_NPM_PACKAGE:-@deepseek-ai/dsh}"
+DSH_VERSION_TAG="${DSH_VERSION_TAG:-}"
+DSH_VERSION="${DSH_VERSION:-}"
+# npm 11 默认拦截 install scripts；这几个原生模块不跑脚本会缺编译产物
+DSH_ALLOW_SCRIPTS="${DSH_ALLOW_SCRIPTS:-@deepseek-ai/dsh-subprocess-local,koffi,node-pty,protobufjs}"
+
+DRY_RUN=0
+FORCE_REBUILD=0
+ONLY=""
+SHOW_HELP=0
+
+failures=0
+proxy_ok=0
+npm_missing_reported=0
+TIMEOUT_BIN=""
+
+# ---------------------------------------------------------------------------
+# 基础工具
+# ---------------------------------------------------------------------------
+
+log() {
+    local line
+    line="[$(date '+%F %T')] $*"
+    printf '%s\n' "$line"
+    printf '%s\n' "$line" >>"$LOG_FILE" 2>/dev/null
+}
+
+# 仅供被 $(...) 捕获的函数内部使用：终端输出走 stderr，避免污染返回的版本号
+log_err() {
+    log "$@" >&2
+}
+
+usage() {
+    cat <<EOF
+用法: bash agent-weekly-update.sh [选项]
+
+选项:
+  --dry-run          只打印将要执行的命令与目标前缀，不做任何修改
+  --only <阶段>      只执行指定阶段，逗号分隔: reasonix,codex,claude,dsh,npm,runtime,multica
+  --force-rebuild    强制重装 dsh-multica-runtime 依赖并重新 build
+  --help, -h         显示本帮助
+
+阶段顺序: reasonix -> codex -> claude -> dsh -> runtime -> multica
+日志文件: $LOG_FILE
+调度示例: 30 2 * * * /usr/bin/env bash $(cd "$(dirname "$0")" && pwd)/agent-weekly-update.sh
+EOF
+}
+
+parse_args() {
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --dry-run) DRY_RUN=1 ;;
+            --force-rebuild) FORCE_REBUILD=1 ;;
+            --only)
+                shift
+                ONLY="${1:-}"
+                ;;
+            --only=*) ONLY="${1#--only=}" ;;
+            --help|-h) SHOW_HELP=1 ;;
+            *) log "!! 未知参数: $1（使用 --help 查看用法）" ;;
+        esac
+        shift
+    done
+}
+
+stage_selected() {
+    [ -z "$ONLY" ] && return 0
+    case ",$ONLY," in
+        *",$1,"*) return 0 ;;
+    esac
+    return 1
+}
+
+tool_selected() {
+    [ -z "$ONLY" ] && return 0
+    case ",$ONLY," in
+        *",$1,"*) return 0 ;;
+        *",npm,"*) return 0 ;;
+    esac
+    return 1
+}
+
+expand_home() {
+    case "$1" in
+        "~") printf '%s\n' "$HOME_DIR" ;;
+        "~/"*) printf '%s\n' "$HOME_DIR/${1#\~/}" ;;
+        *) printf '%s\n' "$1" ;;
+    esac
+}
+
+# 纯 bash 解析符号链接并规范化路径（macOS 无 GNU realpath）
+resolve_path() {
+    local p="$1" n=0 t dir base
+    while [ -L "$p" ] && [ "$n" -lt 40 ]; do
+        t="$(readlink "$p")"
+        case "$t" in
+            /*) p="$t" ;;
+            *) p="$(dirname "$p")/$t" ;;
+        esac
+        n=$((n + 1))
+    done
+    # 规范化 bin/../lib 这类路径，否则 prefix 前缀匹配会失败
+    dir="$(dirname "$p")"
+    base="$(basename "$p")"
+    if [ -d "$dir" ]; then
+        dir="$(cd "$dir" && pwd -P)"
+    fi
+    printf '%s\n' "$dir/$base"
+}
+
+can_write_dir() {
+    [ -d "$1" ] && [ -w "$1" ]
+}
+
+file_mtime() {
+    stat -f %m "$1" 2>/dev/null || stat -c %Y "$1" 2>/dev/null || echo 0
+}
+
+dir_newest() {
+    local d="$1" newest=0 t f
+    [ -d "$d" ] || { printf '0\n'; return 0; }
+    while IFS= read -r f; do
+        t="$(file_mtime "$f")"
+        if [ "${t:-0}" -gt "$newest" ] 2>/dev/null; then
+            newest="$t"
+        fi
+    done < <(find "$d" -type f -not -path "*/node_modules/*" -not -path "*/.git/*" 2>/dev/null)
+    printf '%s\n' "$newest"
+}
+
+# ---------------------------------------------------------------------------
+# dsh 版本解析（semver 语义交给 tools/dsh-version-resolver.cjs）
+# ---------------------------------------------------------------------------
+#
+# 脚本同时被 macOS(3.2)/Linux 使用，不假设存在 GNU coreutils 或 semver CLI，
+# 所以版本比较全部走 node 侧解析器：它优先借用 npm 自带的 semver，借不到时用
+# 内置实现（两者已对 2500+ 组真实版本/范围做过差分，结果一致）。
+
+# 解析器落点优先级：
+#   1) 显式 AWU_RESOLVER
+#   2) 脚本同目录的 tools/（仓库内运行）
+#   3) 脚本同目录的 .awu/（部署时脚本自带解析器）
+#   4) 从脚本内嵌副本解出来（单文件拷贝到 ~/.local/bin 的场景）
+AWU_EMBEDDED_RESOLVER=""
+
+resolver_path() {
+    local self_dir
+    # BASH_SOURCE 可能是 /dev/fd/N（脚本经 source/进程替换执行时），此时没有可靠的
+    # 同目录可查，直接走内嵌副本；路径不可解析也不应该让整个 dsh 阶段失败。
+    self_dir="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd)" || self_dir=""
+
+    if [ -n "${AWU_RESOLVER:-}" ] && [ -f "$AWU_RESOLVER" ]; then
+        printf '%s\n' "$AWU_RESOLVER"
+        return 0
+    fi
+    if [ -n "$self_dir" ] && [ -f "$self_dir/tools/dsh-version-resolver.cjs" ]; then
+        printf '%s\n' "$self_dir/tools/dsh-version-resolver.cjs"
+        return 0
+    fi
+    if [ -n "$self_dir" ] && [ -f "$self_dir/.awu/dsh-version-resolver.cjs" ]; then
+        printf '%s\n' "$self_dir/.awu/dsh-version-resolver.cjs"
+        return 0
+    fi
+
+    # 单文件部署：把内嵌副本写到用户缓存目录（只写一次）
+    if [ -z "$AWU_EMBEDDED_RESOLVER" ]; then
+        AWU_EMBEDDED_RESOLVER="${XDG_CACHE_HOME:-$HOME/.cache}/agent-weekly-update/dsh-version-resolver.cjs"
+        awu_write_resolver "$AWU_EMBEDDED_RESOLVER" 2>/dev/null || true
+        # 缓存目录不可写时退到临时目录
+        if [ ! -f "$AWU_EMBEDDED_RESOLVER" ]; then
+            AWU_EMBEDDED_RESOLVER="${TMPDIR:-/tmp}/awu-resolver-$$.cjs"
+            awu_write_resolver "$AWU_EMBEDDED_RESOLVER" 2>/dev/null || true
+        fi
+    fi
+    if [ -f "$AWU_EMBEDDED_RESOLVER" ]; then
+        printf '%s\n' "$AWU_EMBEDDED_RESOLVER"
+        return 0
+    fi
+    return 1
+}
+
+# 读插件声明的 dsh 范围；读不到时输出空串（由调用方决定兜底策略）
+plugin_dsh_range() {
+    local dir="$1" rp
+    [ -n "$dir" ] && [ -f "$dir/package.json" ] || { printf '\n'; return 0; }
+    rp="$(resolver_path)" || { printf '\n'; return 0; }
+    command -v node >/dev/null 2>&1 || { printf '\n'; return 0; }
+    node "$rp" range "$dir/package.json" 2>/dev/null || printf '\n'
+}
+
+# 本机 node 版本（去掉 v 前缀）
+node_version() {
+    command -v node >/dev/null 2>&1 || { printf '\n'; return 0; }
+    node -p 'process.versions.node' 2>/dev/null | head -n 1
+}
+
+# 拉一次 registry packument，产出 <versions.json> <engines.json> 并回显 latest
+# 参数: <输出目录>   输出: latest 版本号（失败时为空）
+fetch_packument() {
+    local out="$1" url encoded latest
+    encoded="$(printf '%s' "$DSH_NPM_PACKAGE" | sed 's|/|%2F|')"
+    url="${NPM_REGISTRY%/}/$encoded"
+    mkdir -p "$out" 2>/dev/null || return 1
+
+    # dry-run 也真的去查：只有查到版本，--dry-run 才能回答「会装哪个版本」
+    if [ "$DRY_RUN" = 1 ]; then
+        log "[dry-run] GET $url" >&2
+    fi
+
+    # 直连优先，失败且代理可用时带代理重试一次（与其它网络步骤一致）
+    if ! curl -fsSL --max-time 120 "$url" -o "$out/packument.json" 2>/dev/null; then
+        if [ "$proxy_ok" = 1 ]; then
+            log_err "!! registry 直连失败，改用代理 $PROXY_HTTP 重试"
+            curl -fsSL --max-time 120 --proxy "$PROXY_HTTP" "$url" -o "$out/packument.json" 2>/dev/null || return 1
+        else
+            return 1
+        fi
+    fi
+
+    latest="$(node "$(resolver_path)" packument "$out/packument.json" \
+        "$out/versions.json" "$out/engines.json" 2>/dev/null)" || return 1
+    printf '%s\n' "$latest"
+}
+
+# 按「插件范围 + 本机 node + 排除列表」选一个 dsh 版本
+# 参数: <快照目录> <插件范围> <latest> <排除列表>   输出: 版本号或空
+pick_dsh_version() {
+    local out="$1" range="$2" latest="$3" skip="$4" below="${5:-}" rp nv
+    rp="$(resolver_path)" || return 0
+    [ -f "$out/versions.json" ] || return 0
+    nv="$(node_version)"
+    [ -n "$nv" ] || return 0
+    node "$rp" pick "$out/versions.json" "$out/engines.json" \
+        "$nv" "$range" "$latest" "$skip" "$below" 2>/dev/null | sed -n 's/^PICK //p'
+}
+
+# 该 dsh 版本要求的 node 范围（没有声明时为空）
+dsh_node_requirement() {
+    local out="$1" ver="$2"
+    node -p "const e=require('$out/engines.json'); (e['$ver']&&e['$ver'].node)||''" 2>/dev/null | head -n 1
+}
+
+# ---------------------------------------------------------------------------
+# 执行封装：日志 tee、代理 env、超时
+# ---------------------------------------------------------------------------
+
+env_base() {
+    env -u https_proxy -u http_proxy -u all_proxy \
+        -u HTTPS_PROXY -u HTTP_PROXY -u ALL_PROXY \
+        -u no_proxy -u NO_PROXY "$@"
+}
+
+env_proxy() {
+    env https_proxy="$PROXY_HTTP" http_proxy="$PROXY_HTTP" all_proxy="$PROXY_SOCKS" \
+        HTTPS_PROXY="$PROXY_HTTP" HTTP_PROXY="$PROXY_HTTP" ALL_PROXY="$PROXY_SOCKS" "$@"
+}
+
+# run_cmd <秒> [--proxy] <命令...>
+run_cmd() {
+    local secs="$1"; shift
+    local envmode=base
+    if [ "${1:-}" = "--proxy" ]; then
+        envmode=proxy
+        shift
+    fi
+
+    if [ "$DRY_RUN" = 1 ]; then
+        log "[dry-run] timeout ${secs}s: $*"
+        return 0
+    fi
+
+    log "\$ $*"
+
+    local rc=0
+    if [ -n "$TIMEOUT_BIN" ]; then
+        if [ "$envmode" = proxy ]; then
+            "$TIMEOUT_BIN" "$secs" env https_proxy="$PROXY_HTTP" http_proxy="$PROXY_HTTP" \
+                all_proxy="$PROXY_SOCKS" HTTPS_PROXY="$PROXY_HTTP" HTTP_PROXY="$PROXY_HTTP" \
+                ALL_PROXY="$PROXY_SOCKS" "$@" 2>&1 | tee -a "$LOG_FILE"
+        else
+            "$TIMEOUT_BIN" "$secs" env -u https_proxy -u http_proxy -u all_proxy \
+                -u HTTPS_PROXY -u HTTP_PROXY -u ALL_PROXY -u no_proxy -u NO_PROXY \
+                "$@" 2>&1 | tee -a "$LOG_FILE"
+        fi
+        rc=${PIPESTATUS[0]}
+    else
+        # 降级：后台执行 + 定时 kill，超时返回 124
+        local out flag pid wd
+        out="$(mktemp "${TMPDIR:-/tmp}/awu-out.XXXXXX")"
+        flag="$(mktemp "${TMPDIR:-/tmp}/awu-flag.XXXXXX")"
+        rm -f "$flag"
+
+        if [ "$envmode" = proxy ]; then
+            env https_proxy="$PROXY_HTTP" http_proxy="$PROXY_HTTP" all_proxy="$PROXY_SOCKS" \
+                HTTPS_PROXY="$PROXY_HTTP" HTTP_PROXY="$PROXY_HTTP" ALL_PROXY="$PROXY_SOCKS" \
+                "$@" >"$out" 2>&1 &
+        else
+            env -u https_proxy -u http_proxy -u all_proxy \
+                -u HTTPS_PROXY -u HTTP_PROXY -u ALL_PROXY -u no_proxy -u NO_PROXY \
+                "$@" >"$out" 2>&1 &
+        fi
+        pid=$!
+
+        ( sleep "$secs"; : >"$flag"; kill -TERM "$pid" 2>/dev/null; sleep 2; kill -KILL "$pid" 2>/dev/null ) >/dev/null 2>&1 &
+        wd=$!
+
+        wait "$pid"
+        rc=$?
+        kill "$wd" 2>/dev/null
+        wait "$wd" 2>/dev/null
+
+        tee -a "$LOG_FILE" <"$out"
+        rm -f "$out"
+
+        if [ -f "$flag" ]; then
+            rm -f "$flag"
+            log "!! 命令超时(${secs}s): $*"
+            return 124
+        fi
+    fi
+
+    return "$rc"
+}
+
+# 只读捕获：版本、npm prefix、daemon status 等，dry-run 下也执行
+capture_base() {
+    env -u https_proxy -u http_proxy -u all_proxy \
+        -u HTTPS_PROXY -u HTTP_PROXY -u ALL_PROXY \
+        -u no_proxy -u NO_PROXY "$@" 2>&1
+}
+
+# 网络步骤：直连失败且代理可用时带代理重试一次
+retry_net() {
+    local secs="$1" label="$2"; shift 2
+    if run_cmd "$secs" "$@"; then
+        return 0
+    fi
+    if [ "$proxy_ok" != 1 ]; then
+        log "!! $label 直连失败，且无可用代理，跳过重试"
+        return 1
+    fi
+    log "!! $label 直连失败，改用代理 $PROXY_HTTP 重试一次"
+    run_cmd "$secs" --proxy "$@"
+}
+
+# ---------------------------------------------------------------------------
+# 探测与诊断
+# ---------------------------------------------------------------------------
+
+detect_proxy() {
+    local port
+    port="$(printf '%s' "$PROXY_HTTP" | sed -n 's/.*:\([0-9][0-9]*\)$/\1/p')"
+    [ -n "$port" ] || port=7890
+    if (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then
+        proxy_ok=1
+        log "==> 代理可用: ${PROXY_HTTP}（默认直连，网络步骤失败时才使用）"
+    else
+        proxy_ok=0
+        log "==> 代理不可达: ${PROXY_HTTP}（全部直连）"
+    fi
+}
+
+tool_version() {
+    local name="$1" bin
+    bin="$(command -v "$name" 2>/dev/null)" || return 0
+    [ -n "$bin" ] || return 0
+    "$bin" --version 2>/dev/null | head -n 1
+}
+
+npm_global_prefix() {
+    local npm
+    npm="$(command -v npm 2>/dev/null)" || return 1
+    [ -n "$npm" ] || return 1
+    "$npm" prefix -g 2>/dev/null | tail -n 1
+}
+
+diagnose() {
+    log "==> 环境诊断"
+    log "    平台: $(uname -s)/$(uname -m) | bash ${BASH_VERSION}"
+    log "    npm: $(command -v npm 2>/dev/null || echo 未找到)"
+    local npm
+    npm="$(command -v npm 2>/dev/null)" || npm=""
+    if [ -n "$npm" ]; then
+        log "    npm 版本: $("$npm" -v 2>/dev/null | head -n 1)"
+    fi
+    log "    npm 全局 prefix: $(npm_global_prefix || echo 未知)"
+    log "    git: $(command -v git 2>/dev/null || echo 未找到)"
+    log "    pnpm: $(command -v pnpm 2>/dev/null || echo 未找到)"
+    log "    安装前缀: $LOCAL_PREFIX"
+
+    local t bin ver
+    for t in reasonix codex claude dsh; do
+        bin="$(command -v "$t" 2>/dev/null)" || bin=""
+        if [ -z "$bin" ]; then
+            log "    $t: 未安装"
+        else
+            ver="$(tool_version "$t")"
+            log "    $t: $(resolve_path "$bin")${ver:+ ($ver)}"
+        fi
+    done
+
+    bin="$(command -v multica 2>/dev/null)" || bin=""
+    if [ -z "$bin" ]; then
+        log "    multica: 未安装"
+    else
+        ver="$(multica_version)"
+        log "    multica: $(resolve_path "$bin")${ver:+ ($ver)}"
+    fi
+
+    command -v npm >/dev/null 2>&1 || \
+        log "!! 未找到 npm：npm 工具、pnpm 与 multica 的安装步骤将无法执行"
+    command -v git >/dev/null 2>&1 || \
+        log "!! 未找到 git：dsh-multica-runtime 不存在时无法 clone"
+}
+
+# ---------------------------------------------------------------------------
+# npm 工具：fresh / in-place / takeover
+# ---------------------------------------------------------------------------
+
+PLAN_MODE=""
+PLAN_PREFIX=""
+PLAN_EXISTING=""
+PLAN_REAL=""
+
+is_npm_managed() {
+    local real="$1" prefix="$2"
+    case "$real" in
+        "$prefix"/lib/node_modules/*) return 0 ;;
+    esac
+    return 1
+}
+
+decide_install_plan() {
+    local name="$1" existing real prefix
+    existing="$(command -v "$name" 2>/dev/null)" || existing=""
+    if [ -z "$existing" ]; then
+        PLAN_MODE=fresh
+        PLAN_PREFIX="$LOCAL_PREFIX"
+        PLAN_EXISTING=""
+        PLAN_REAL=""
+        return 0
+    fi
+
+    real="$(resolve_path "$existing")"
+    prefix="$(npm_global_prefix || true)"
+
+    PLAN_EXISTING="$existing"
+    PLAN_REAL="$real"
+
+    if [ -n "$prefix" ] && is_npm_managed "$real" "$prefix"; then
+        PLAN_MODE=in-place
+        PLAN_PREFIX="$prefix"
+    elif is_npm_managed "$real" "$LOCAL_PREFIX"; then
+        # 已由本脚本装到默认前缀（~/.local 自身也是 npm prefix）
+        PLAN_MODE=in-place
+        PLAN_PREFIX="$LOCAL_PREFIX"
+    else
+        PLAN_MODE=takeover
+        PLAN_PREFIX="$LOCAL_PREFIX"
+    fi
+}
+
+takeover_cmd() {
+    # 注意：bash 3.2 下 `local a="$1" b="$a"` 中 b 引用不到同一行的 a（set -u 会报
+    # unbound variable），所以必须分行赋值。
+    local name="$1" old="$2"
+    local new="$LOCAL_BIN/$name"
+    [ -n "$old" ] || return 0
+    [ "$(resolve_path "$old")" = "$(resolve_path "$new")" ] && return 0
+
+    local action="接管 $name: $old -> $new"
+    if [ "$DRY_RUN" = 1 ]; then
+        log "[dry-run] $action"
+        return 0
+    fi
+
+    if ! can_write_dir "$(dirname "$old")"; then
+        log "!! 无法写 $(dirname "$old")，未接管；请确保 $LOCAL_BIN 在 PATH 最前"
+        return 0
+    fi
+
+    if [ -d "$old" ]; then
+        log "!! $old 是目录，跳过接管"
+        return 0
+    fi
+
+    if rm -f "$old" && ln -s "$new" "$old"; then
+        log "==> $action"
+    else
+        log "!! 接管失败 $old"
+    fi
+}
+
+npm_install() {
+    local pkg="$1" prefix="$2" secs="$3"
+    retry_net "$secs" "npm install -g $pkg" \
+        npm install -g "$pkg" --registry="$NPM_REGISTRY" --prefix="$prefix"
+}
+
+ensure_npm_tool() {
+    local name="$1" pkg="$2" secs="$3"
+
+    if ! command -v npm >/dev/null 2>&1; then
+        if [ "$npm_missing_reported" != 1 ]; then
+            npm_missing_reported=1
+            failures=$((failures + 1))
+            log "!! 未找到 npm：跳过所有 npm 工具"
+        fi
+        return 0
+    fi
+
+    decide_install_plan "$name"
+    local mode="$PLAN_MODE" prefix="$PLAN_PREFIX" existing="$PLAN_EXISTING" real="$PLAN_REAL"
+    local before=""
+    [ -n "$existing" ] && before="$(tool_version "$name")"
+
+    log "==> $name 安装方式=${mode}，prefix=$prefix"
+    [ -n "$existing" ] && log "    现有命令: $existing -> $real"
+
+    if ! npm_install "$pkg" "$prefix" "$secs"; then
+        if [ "$mode" = in-place ] && ! can_write_dir "$prefix/lib/node_modules"; then
+            log "!! 全局 prefix 写入失败，回退到 $LOCAL_PREFIX"
+            prefix="$LOCAL_PREFIX"
+            mode="takeover"
+            if ! npm_install "$pkg" "$prefix" "$secs"; then
+                failures=$((failures + 1))
+                log "!! $name 安装失败"
+                return 0
+            fi
+        else
+            failures=$((failures + 1))
+            log "!! $name 安装失败"
+            return 0
+        fi
+    fi
+
+    # npm 偶发丢失 bin 链接：命令不在 PATH 就重装一次
+    if [ "$DRY_RUN" != 1 ] && ! command -v "$name" >/dev/null 2>&1; then
+        log "!! $name 命令在安装后丢失，自动重装一次"
+        if ! npm_install "$pkg" "$prefix" "$secs" || ! command -v "$name" >/dev/null 2>&1; then
+            failures=$((failures + 1))
+            log "!! $name 重装失败"
+            return 0
+        fi
+    fi
+
+    if [ "$mode" = takeover ]; then
+        takeover_cmd "$name" "$existing"
+    fi
+
+    local after
+    after="$(tool_version "$name")"
+    log "==> $name 版本: ${before:-(未安装)} -> ${after:-(未知)}（命令 $(command -v "$name" 2>/dev/null || echo 未找到)）"
+}
+
+# ---------------------------------------------------------------------------
+# dsh：按「插件范围 + 本机 node」自动选版，失败回滚
+# ---------------------------------------------------------------------------
+#
+# 与其它 npm 工具不同，dsh 不能简单装「最新版」：必须落在插件声明的 engines.dsh
+# 范围内，否则 dsh plugin add 会直接拒装（实测报 incompatible with dsh ...）。
+# 同时还要满足该 dsh 版本自己的 engines.node，否则 npm 会 EBADENGINE 或运行时炸。
+# 历史教训：
+#   - 2026-09-23 用 @latest 装出「CLI 旧版 + 子包新版」混合树，STARTUP_FAILED；
+#   - 2026-12-14 改跟插件 peer caret 范围（^0.2.0-rc.1），插件升到双通道后，
+#     该范围在 npm 语义下永远解析不到 0.3，等于把机器永久钉在 0.2。
+#     现在改为显式枚举版本再按 DSH 语义筛选，不再把范围交给 npm。
+
+DSH_LATEST_TAG=""     # 本轮 registry 的 latest，供回滚时复用
+DSH_RANGE_MISMATCH=0  # 实际装上版本是否偏离插件范围（供 runtime 段判断）
+
+dsh_current_version() {
+    command -v dsh >/dev/null 2>&1 || { printf '\n'; return 0; }
+    dsh --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?' | head -n 1
+}
+
+# 安装指定版本到目标 prefix
+dsh_install_version() {
+    local ver="$1" prefix="$2" secs="$3"
+    retry_net "$secs" "npm install -g $DSH_NPM_PACKAGE@$ver" \
+        npm install -g "$DSH_NPM_PACKAGE@$ver" \
+        --registry="$NPM_REGISTRY" --prefix="$prefix" \
+        --allow-scripts="$DSH_ALLOW_SCRIPTS"
+}
+
+# 解析要安装的版本；输出版本号，无法判定时输出空并返回 1
+resolve_dsh_target() {
+    local range="$1"
+
+    # 显式钉死版本优先（应急/回退用）
+    if [ -n "$DSH_VERSION" ]; then
+        log_err "==> dsh 版本由 DSH_VERSION 指定: $DSH_VERSION"
+        printf '%s\n' "$DSH_VERSION"
+        return 0
+    fi
+
+    # 显式指定 dist-tag 时直接问 registry
+    if [ -n "$DSH_VERSION_TAG" ]; then
+        local tagged
+        tagged="$(npm view "$DSH_NPM_PACKAGE@$DSH_VERSION_TAG" version \
+            --registry="$NPM_REGISTRY" 2>/dev/null \
+            | grep -oE '[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?' | head -n 1)"
+        if [ -n "$tagged" ]; then
+            log_err "==> dsh 版本来自 dist-tag $DSH_VERSION_TAG: $tagged"
+            DSH_LATEST_TAG="$tagged"
+            printf '%s\n' "$tagged"
+            return 0
+        fi
+        log_err "!! 读取 dist-tag $DSH_VERSION_TAG 失败，改为自动解析"
+    fi
+
+    local snap="$DIST_TMP/snapshot" latest
+    latest="$(fetch_packument "$snap")"
+    if [ -z "$latest" ] || [ ! -f "$snap/versions.json" ]; then
+        log_err "!! 拉取 registry 版本列表失败，回退为装 latest"
+        printf '%s\n' "latest"
+        return 0
+    fi
+    DSH_LATEST_TAG="$latest"
+
+    local picked
+    picked="$(pick_dsh_version "$snap" "$range" "$latest" "")"
+    if [ -z "$picked" ]; then
+        log_err "!! 没有同时满足插件范围与 node 要求的 dsh 版本"
+        [ -n "$range" ] && log_err "    插件要求: engines.dsh=$range"
+        log_err "    本机 node: $(node_version)（可升级 node，或用 DSH_VERSION 指定）"
+        return 1
+    fi
+
+    local req
+    req="$(dsh_node_requirement "$snap" "$picked")"
+    log_err "==> 选定 dsh ${picked}（插件范围 ${range:-未声明}；latest=${latest}；node=$(node_version)${req:+；该版本要求 node $req}）"
+    printf '%s\n' "$picked"
+}
+
+ensure_dsh() {
+    local secs=600
+
+    if ! command -v npm >/dev/null 2>&1; then
+        if [ "$npm_missing_reported" != 1 ]; then
+            npm_missing_reported=1
+            failures=$((failures + 1))
+            log "!! 未找到 npm：跳过所有 npm 工具"
+        fi
+        return 0
+    fi
+    if ! command -v node >/dev/null 2>&1; then
+        failures=$((failures + 1))
+        log "!! 未找到 node，无法解析 dsh 版本，跳过 dsh"
+        return 0
+    fi
+    if ! resolver_path >/dev/null 2>&1; then
+        failures=$((failures + 1))
+        log "!! 未找到 tools/dsh-version-resolver.cjs，无法安全选择 dsh 版本"
+        log "    请把 tools/ 与脚本放在同一目录，或用 AWU_RESOLVER=<路径> 指定"
+        return 0
+    fi
+
+    local pdir range=""
+    pdir="$(runtime_dir 2>/dev/null || true)"
+    if [ -n "$pdir" ] && [ -f "$pdir/package.json" ]; then
+        range="$(plugin_dsh_range "$pdir" | head -n 1)"
+    fi
+    if [ -n "$range" ]; then
+        log "==> 插件 $pdir 要求 dsh: $range"
+    else
+        log "==> 未读到插件引擎范围（插件目录缺失或未声明），将跟随 latest"
+    fi
+
+    decide_install_plan dsh
+    local mode="$PLAN_MODE" prefix="$PLAN_PREFIX" existing="$PLAN_EXISTING" real="$PLAN_REAL"
+    local before
+    before="$(dsh_current_version)"
+
+    log "==> dsh 安装方式=${mode}，prefix=$prefix"
+    if [ -n "$existing" ]; then
+        log "    现有命令: $existing -> ${real}（当前版本 ${before:-未知}）"
+    fi
+
+    local target
+    if ! target="$(resolve_dsh_target "$range")"; then
+        failures=$((failures + 1))
+        log "!! 无法解析可安装的 dsh 版本，保持现有安装不动"
+        return 0
+    fi
+    [ -n "$target" ] || target="latest"
+
+    if [ "$DRY_RUN" = 1 ]; then
+        log "[dry-run] 将执行: npm install -g $DSH_NPM_PACKAGE@$target --prefix=$prefix --allow-scripts=$DSH_ALLOW_SCRIPTS"
+        return 0
+    fi
+
+    local rc=0 attempted="$target"
+    dsh_install_version "$target" "$prefix" "$secs" || rc=$?
+
+    if [ "$rc" -ne 0 ] && [ "$mode" = in-place ] && ! can_write_dir "$prefix/lib/node_modules"; then
+        log "!! 全局 prefix 写入失败，回退到 $LOCAL_PREFIX"
+        prefix="$LOCAL_PREFIX"
+        mode="takeover"
+        rc=0
+        dsh_install_version "$target" "$prefix" "$secs" || rc=$?
+    fi
+
+    # 回滚：目标版本装不上时，排除它再选一个次优版本
+    if [ "$rc" -ne 0 ]; then
+        log "!! dsh $target 安装失败(退出码 $rc)，尝试回滚到次优版本"
+        local snap="$DIST_TMP/snapshot" fallback=""
+        if [ -f "$snap/versions.json" ]; then
+            # 回滚必须往低版本走：装 0.3.0-rc.1 失败时不能「回滚」到更新的 0.3.0-rc.2
+            fallback="$(pick_dsh_version "$snap" "$range" "$DSH_LATEST_TAG" "$attempted" "$attempted")"
+        fi
+        if [ -n "$fallback" ] && [ "$fallback" != "$attempted" ]; then
+            log "==> 回滚候选: dsh $fallback"
+            local rrc=0
+            dsh_install_version "$fallback" "$prefix" "$secs" || rrc=$?
+            if [ "$rrc" -eq 0 ]; then
+                log "==> 已回滚到 dsh $fallback"
+                attempted="$fallback"
+                rc=0
+            else
+                log "!! 回滚到 $fallback 也失败(退出码 $rrc)"
+            fi
+        else
+            log "!! 没有可回滚的候选版本"
+        fi
+        [ "$rc" -ne 0 ] && failures=$((failures + 1))
+    fi
+
+    # npm 偶发丢失 bin 链接：命令不在 PATH 就重装一次
+    if [ "$rc" -eq 0 ] && ! command -v dsh >/dev/null 2>&1; then
+        log "!! dsh 命令在安装后丢失，自动重装一次"
+        if ! dsh_install_version "$attempted" "$prefix" "$secs" || ! command -v dsh >/dev/null 2>&1; then
+            failures=$((failures + 1))
+            log "!! dsh 重装失败"
+            return 0
+        fi
+    fi
+
+    if [ "$mode" = takeover ]; then
+        takeover_cmd dsh "$existing"
+    fi
+
+    local after
+    after="$(dsh_current_version)"
+    log "==> dsh 版本: ${before:-(未安装)} -> ${after:-(未知)}（命令 $(command -v dsh 2>/dev/null || echo 未找到)）"
+
+    # 自检：实际装上的版本必须仍落在插件范围内，否则后面 plugin add 必被拒
+    if [ -n "$after" ] && [ -n "$range" ]; then
+        if [ "$(node "$(resolver_path)" sat "$after" "$range" 2>/dev/null)" = "yes" ]; then
+            DSH_RANGE_MISMATCH=0
+        else
+            DSH_RANGE_MISMATCH=1
+            log "!! 装上的 dsh $after 不在插件要求范围 $range 内；后续插件注册将跳过"
+        fi
+    fi
+}
+
+
+# pnpm 10+ 默认不跑依赖的 install/postinstall 脚本，遇到需要构建的原生模块会直接以
+# ERR_PNPM_IGNORED_BUILDS 失败（pnpm 11 实测退出码 1）。插件依赖树里目前只有 koffi
+# 需要构建（node-pty 在其 0.3 依赖里已改为预编译）。allowBuilds 是 pnpm 认可的写法
+# （写进 pnpm-workspace.yaml，该文件在插件仓库里被 .gitignore 忽略，不会污染工作树）。
+# 只放行确实需要的包，不用 --dangerously-allow-all-builds。
+ensure_runtime_build_allowlist() {
+    local dir="$1"
+    local ws="$dir/pnpm-workspace.yaml"
+    [ -d "$dir" ] || return 0
+    if [ -f "$ws" ] && grep -q "allowBuilds" "$ws" 2>/dev/null; then
+        log "==> pnpm allowBuilds 已配置，跳过"
+        return 0
+    fi
+    if [ "$DRY_RUN" = 1 ]; then
+        log "[dry-run] 将写入 $ws（allowBuilds: koffi）"
+        return 0
+    fi
+    if [ -f "$ws" ]; then
+        # 已有内容但没写 allowBuilds：追加，不覆盖原有 packages/storeDir 等设置
+        printf 'allowBuilds:\n  koffi: true\n' >> "$ws" 2>/dev/null \
+            || { log "!! 无法写 $ws，pnpm install 可能因忽略构建脚本而失败"; return 0; }
+    else
+        printf 'packages:\n  - "."\nallowBuilds:\n  koffi: true\n' > "$ws" 2>/dev/null \
+            || { log "!! 无法写 $ws，pnpm install 可能因忽略构建脚本而失败"; return 0; }
+    fi
+    log "==> 已写入 pnpm allowBuilds（koffi），放行原生模块构建脚本"
+}
+
+# ---------------------------------------------------------------------------
+# dsh-multica-runtime
+# ---------------------------------------------------------------------------
+
+runtime_dir() {
+    if [ -n "${DSH_MULTICA_RUNTIME:-}" ]; then
+        expand_home "$DSH_MULTICA_RUNTIME"
+        return 0
+    fi
+
+    local pkg="$HOME_DIR/.dsh/profiles/$MULTICA_PROFILE/package.json" dep=""
+    if [ -f "$pkg" ]; then
+        if command -v node >/dev/null 2>&1; then
+            dep="$(node -p "const p=require('$pkg'); const d=p.dependencies&&p.dependencies['@multica-ai/dsh-runtime']; (typeof d==='string'&&d.startsWith('link:'))?d.slice(5):''" 2>/dev/null)" || dep=""
+        fi
+        if [ -z "$dep" ]; then
+            dep="$(sed -n 's/.*"@multica-ai\/dsh-runtime"[[:space:]]*:[[:space:]]*"link:\([^"]*\)".*/\1/p' "$pkg" | head -n 1)"
+        fi
+        if [ -n "$dep" ]; then
+            expand_home "$dep"
+            return 0
+        fi
+    fi
+
+    printf '%s\n' "$HOME_DIR/dsh-multica-runtime"
+}
+
+ensure_pnpm() {
+    command -v pnpm >/dev/null 2>&1 && return 0
+    command -v npm >/dev/null 2>&1 || {
+        log "!! 未找到 pnpm 且无 npm，无法安装"
+        return 1
+    }
+    log "==> 未找到 pnpm，使用 npm 安装到 $LOCAL_PREFIX"
+    npm_install pnpm "$LOCAL_PREFIX" 600 && command -v pnpm >/dev/null 2>&1
+}
+
+# profile 的 node_modules 绑定创建它时的 pnpm store 大版本；
+# 系统 pnpm 升级后直接 add 插件会报 ERR_PNPM_UNEXPECTED_STORE，这里检测并重建。
+yaml_value() {
+    local file="$1" key="$2" v=""
+    v="$(sed -n "s/.*\"$key\"[[:space:]]*:[[:space:]]*\"\\([^\"]*\\)\".*/\\1/p" "$file" | head -n 1)"
+    if [ -z "$v" ]; then
+        v="$(sed -n "s/^[[:space:]]*$key:[[:space:]]*//p" "$file" | head -n 1 | tr -d '"' | tr -d "'")"
+    fi
+    printf '%s\n' "$v"
+}
+
+normalize_dir() {
+    if [ -d "$1" ]; then
+        ( cd "$1" && pwd -P )
+    else
+        printf '%s\n' "$1"
+    fi
+}
+
+ensure_profile_store() {
+    local dir pkg modules old_store cur_store old_pm
+    dir="$HOME_DIR/.dsh/profiles/$MULTICA_PROFILE"
+    pkg="$dir/package.json"
+    modules="$dir/node_modules/.modules.yaml"
+    [ -f "$pkg" ] || return 0
+    [ -f "$modules" ] || return 0
+    command -v pnpm >/dev/null 2>&1 || return 0
+
+    old_store="$(expand_home "$(yaml_value "$modules" storeDir)")"
+    old_pm="$(yaml_value "$modules" packageManager)"
+    cur_store="$(expand_home "$(pnpm store path 2>/dev/null | tail -n 1)")"
+
+    if [ -z "$old_store" ] || [ -z "$cur_store" ]; then
+        log "==> 无法判定 profile 的 pnpm store（已用=${old_store:-未知}，当前=${cur_store:-未知}），跳过检测"
+        return 0
+    fi
+
+    old_store="$(normalize_dir "$old_store")"
+    cur_store="$(normalize_dir "$cur_store")"
+
+    if [ "$old_store" = "$cur_store" ]; then
+        log "==> profile pnpm store 一致: $cur_store"
+        return 0
+    fi
+
+    log "!! profile 的 pnpm store 不一致: 已用=${old_store}（${old_pm:-未知}），当前=$cur_store"
+    log "==> 重建 profile 依赖链接: cd $dir && CI=true pnpm install --no-lockfile"
+    if [ "$DRY_RUN" = 1 ]; then
+        log "[dry-run] 将执行: cd $dir && CI=true pnpm install --no-lockfile"
+        return 0
+    fi
+
+    if ( cd "$dir" && run_cmd 600 env CI=true pnpm install --no-lockfile ); then
+        log "==> profile 依赖链接已重建"
+    else
+        failures=$((failures + 1))
+        log "!! profile 依赖重建失败，dsh plugin add 可能失败"
+    fi
+}
+
+ensure_runtime() {
+    if ! command -v dsh >/dev/null 2>&1; then
+        failures=$((failures + 1))
+        log "!! 未找到 dsh，跳过 dsh-multica-runtime"
+        return 0
+    fi
+
+    local dir
+    dir="$(runtime_dir)"
+    log "==> dsh-multica-runtime 目录: $dir"
+
+    if [ ! -d "$dir" ]; then
+        if ! command -v git >/dev/null 2>&1; then
+            failures=$((failures + 1))
+            log "!! 未找到 git，无法克隆 dsh-multica-runtime"
+            return 0
+        fi
+        log "==> 目录不存在，克隆 $RUNTIME_REPO"
+        if ! retry_net 900 "git clone dsh-multica-runtime" git clone "$RUNTIME_REPO" "$dir"; then
+            failures=$((failures + 1))
+            log "!! 克隆失败，跳过插件安装"
+            return 0
+        fi
+    fi
+
+    local has_deps=0 has_dist=0 stale=0
+    [ -d "$dir/node_modules" ] && has_deps=1
+    if [ -d "$dir/dist" ] && [ -n "$(ls -A "$dir/dist" 2>/dev/null)" ]; then
+        has_dist=1
+    fi
+    if [ "$has_dist" = 1 ]; then
+        local src_t dist_t
+        src_t="$(dir_newest "$dir/src")"
+        dist_t="$(dir_newest "$dir/dist")"
+        if [ "${src_t:-0}" -gt "${dist_t:-0}" ] 2>/dev/null; then
+            stale=1
+        fi
+    fi
+
+    local deps_txt="无" dist_txt="无" stale_txt=""
+    [ "$has_deps" = 1 ] && deps_txt="有"
+    [ "$has_dist" = 1 ] && dist_txt="有"
+    [ "$stale" = 1 ] && stale_txt="（src 比 dist 新）"
+    log "    状态: node_modules=${deps_txt}，dist=$dist_txt$stale_txt"
+
+    local need=0
+    if [ "$has_deps" = 0 ] || [ "$has_dist" = 0 ] || [ "$stale" = 1 ] || [ "$FORCE_REBUILD" = 1 ]; then
+        need=1
+    fi
+
+    if [ "$need" = 1 ]; then
+        if ! ensure_pnpm; then
+            failures=$((failures + 1))
+            return 0
+        fi
+        # pnpm 10+ 会拦住依赖的构建脚本；不先放行，install 会以
+        # ERR_PNPM_IGNORED_BUILDS 失败（pnpm 11 实测退出码 1）
+        ensure_runtime_build_allowlist "$dir"
+        log "==> pnpm install --no-lockfile"
+        if [ "$DRY_RUN" = 1 ]; then
+            # dry-run 下目录可能尚未真实 clone，不能 cd
+            run_cmd 900 env CI=true pnpm install --no-lockfile
+        elif ! ( cd "$dir" && run_cmd 900 env CI=true pnpm install --no-lockfile ); then
+            failures=$((failures + 1))
+            log "!! pnpm install 失败"
+            return 0
+        fi
+        log "==> pnpm check（typecheck + test + build）"
+        if [ "$DRY_RUN" = 1 ]; then
+            run_cmd 900 pnpm check
+        elif ! ( cd "$dir" && run_cmd 900 pnpm check ); then
+            failures=$((failures + 1))
+            log "!! pnpm check 失败"
+            return 0
+        fi
+    else
+        log "==> 依赖与 dist 已就绪，跳过 install/check"
+    fi
+
+    # 注册前自检：用与 DSH 相同语义判断「当前 dsh 能否加载这个插件」，
+    # 不一致就别盲目 add —— add 失败会留下半成品 profile，且报错不如这里清晰。
+    local range="" cur ok
+    range="$(plugin_dsh_range "$dir" | head -n 1)"
+    cur="$(dsh_current_version)"
+    if [ -n "$range" ] && [ -n "$cur" ]; then
+        ok="$(node "$(resolver_path)" sat "$cur" "$range" 2>/dev/null)"
+        if [ "$ok" != "yes" ]; then
+            failures=$((failures + 1))
+            log "!! 全局 dsh $cur 不在插件要求范围 $range 内，跳过注册（避免被拒装）"
+            log "    处理: 升级 dsh 频道，或回退插件版本；也可用 DSH_VERSION 钉死 dsh"
+            return 0
+        fi
+    fi
+
+    # 插件注册前先确保 profile 的 pnpm store 与当前 pnpm 匹配
+    ensure_profile_store
+
+    # run_cmd 已把输出 tee 进总日志，这里只需在失败时回看尾部判断原因
+    log "==> dsh plugin --profile $MULTICA_PROFILE add $dir"
+    local add_rc=0
+    run_cmd 300 dsh plugin --profile "$MULTICA_PROFILE" add "$dir" || add_rc=$?
+    if [ "$add_rc" -ne 0 ]; then
+        failures=$((failures + 1))
+        log "!! dsh plugin add 失败(退出码 $add_rc)"
+        # 被 DSH 判定为「插件与运行时版本不兼容」时给出可操作的指引，
+        # 这条判定就是之前 0.2 插件跑在 0.3 上失败的原因。
+        local tail_txt
+        tail_txt="$(tail -n 60 "$LOG_FILE" 2>/dev/null)"
+        if printf '%s' "$tail_txt" | grep -qi "incompatible with dsh"; then
+            local req
+            req="$(printf '%s' "$tail_txt" | grep -oE 'requirements \{[^}]*\}' | tail -n 1)"
+            log "    拒装原因: dsh $cur 与插件版本不兼容${req:+（${req}）}"
+            log "    处理: 升级插件 / 调整 dsh 频道；不建议 allow-version 绕过（可能崩溃或丢数据）"
+        fi
+    fi
+
+    # 冒烟：--list-models 走完整 loader，能捕获 --probe 漏掉的加载失败
+    if [ "$DRY_RUN" = 1 ]; then
+        log "==> [dry-run] 将执行 dsh --profile $MULTICA_PROFILE --list-models 冒烟"
+        return 0
+    fi
+    if run_cmd 120 dsh --profile "$MULTICA_PROFILE" --list-models >/dev/null 2>&1; then
+        log "==> dsh --profile $MULTICA_PROFILE --list-models 通过"
+        return 0
+    fi
+
+    failures=$((failures + 1))
+    log "!! dsh --profile $MULTICA_PROFILE --list-models 失败，插件可能未正确加载"
+    local local_agent="未安装"
+    local agent_pkg="$dir/node_modules/@deepseek-ai/dsh-agent/package.json"
+    if [ -f "$agent_pkg" ]; then
+        local_agent="$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$agent_pkg" | head -n 1)"
+        [ -n "$local_agent" ] || local_agent="未知"
+    fi
+    log "   诊断: 全局 dsh=$(dsh --version 2>/dev/null | head -n 1) / 本地 dsh-agent=$local_agent" \
+        "（插件 peer 范围 ${range}；两者不在同一频道时需调整 dsh 版本或插件版本）"
+}
+
+# ---------------------------------------------------------------------------
+# multica
+# ---------------------------------------------------------------------------
+
+multica_version() {
+    command -v multica >/dev/null 2>&1 || return 0
+    multica version 2>/dev/null | head -n 1
+}
+
+run_multica_installer() {
+    retry_net 900 "multica install.sh" \
+        bash -c "curl -fsSL $MULTICA_INSTALL_SH | bash"
+}
+
+daemon_running() {
+    local out="$1" rc="$2"
+    if printf '%s' "$out" | grep -qiE 'not running|stopped|inactive|no daemon|未运行'; then
+        return 1
+    fi
+    [ "$rc" -eq 0 ]
+}
+
+ensure_multica() {
+    if command -v multica >/dev/null 2>&1; then
+        local before after status_out status_rc
+        before="$(multica_version)"
+        log "==> multica 已安装，运行官方安装器升级 CLI"
+        if ! run_multica_installer; then
+            failures=$((failures + 1))
+            log "!! multica 升级失败，继续检查 daemon"
+        fi
+        after="$(multica_version)"
+        log "==> multica 版本: ${before:-未知} -> ${after:-未知}"
+
+        status_out="$(capture_base multica daemon status)"
+        status_rc=$?
+
+        if [ "$before" != "$after" ]; then
+            log "==> CLI 已升级，重启 daemon 以加载新二进制"
+            if ! run_cmd 300 multica daemon restart; then
+                failures=$((failures + 1))
+                log "!! daemon restart 失败"
+            fi
+        elif ! daemon_running "$status_out" "$status_rc"; then
+            log "==> daemon 未运行，执行 daemon start"
+            if ! run_cmd 300 multica daemon start; then
+                failures=$((failures + 1))
+                log "!! daemon start 失败"
+            fi
+        else
+            log "==> daemon 正在运行，无需重启"
+        fi
+        return 0
+    fi
+
+    log "==> multica 未安装，运行官方安装器"
+    if ! run_multica_installer; then
+        failures=$((failures + 1))
+        log "!! multica 安装失败"
+        return 0
+    fi
+    if [ "$DRY_RUN" != 1 ] && ! command -v multica >/dev/null 2>&1; then
+        failures=$((failures + 1))
+        log "!! 安装器执行完成但未找到 multica 命令，请检查 PATH"
+        return 0
+    fi
+
+    log "==> multica setup self-host --server-url $MULTICA_SERVER_URL --app-url $MULTICA_SERVER_URL"
+    if ! run_cmd 600 multica setup self-host \
+        --server-url "$MULTICA_SERVER_URL" --app-url "$MULTICA_SERVER_URL"; then
+        failures=$((failures + 1))
+        log "!! multica setup 失败，请查看上方输出"
+    fi
+
+    if ! run_cmd 300 multica daemon start; then
+        failures=$((failures + 1))
+        log "!! daemon start 失败"
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# main
+# ---------------------------------------------------------------------------
+
+main() {
+    parse_args "$@"
+    if [ "$SHOW_HELP" = 1 ]; then
+        usage
+        return 0
+    fi
+
+    mkdir -p "$LOG_DIR" 2>/dev/null || true
+    : >>"$LOG_FILE" 2>/dev/null || true
+
+    log "========== agent-weekly-update (bash) 开始 =========="
+    local argdesc=""
+    [ "$DRY_RUN" = 1 ] && argdesc="dry-run "
+    [ "$FORCE_REBUILD" = 1 ] && argdesc="${argdesc}force-rebuild "
+    if [ -n "$ONLY" ]; then
+        argdesc="${argdesc}only=$ONLY"
+    else
+        argdesc="${argdesc}全量"
+    fi
+    log "==> 参数: $argdesc"
+
+    case ":$PATH:" in
+        *":$LOCAL_BIN:"*) ;;
+        *) PATH="$LOCAL_BIN:$PATH" ;;
+    esac
+    export PATH
+
+    if command -v timeout >/dev/null 2>&1; then
+        TIMEOUT_BIN=timeout
+    elif command -v gtimeout >/dev/null 2>&1; then
+        TIMEOUT_BIN=gtimeout
+    else
+        TIMEOUT_BIN=""
+        log "==> 未找到 timeout/gtimeout，超时降级为后台定时 kill"
+    fi
+
+    detect_proxy
+    diagnose
+
+    # 本轮临时目录（registry 快照、plugin add 输出等），退出时清理
+    DIST_TMP="$(mktemp -d "${TMPDIR:-/tmp}/awu.XXXXXX" 2>/dev/null || printf '%s' "${TMPDIR:-/tmp}/awu.$$")"
+    mkdir -p "$DIST_TMP" 2>/dev/null || true
+
+    local t
+    for t in reasonix codex claude dsh; do
+        case "$t" in
+            reasonix) tool_selected reasonix && ensure_npm_tool reasonix reasonix 600 ;;
+            codex) tool_selected codex && ensure_npm_tool codex @openai/codex 600 ;;
+            claude) tool_selected claude && ensure_npm_tool claude @anthropic-ai/claude-code 600 ;;
+            # dsh 单独走 ensure_dsh：它的版本必须匹配插件 engines.dsh，不能装「最新」
+            dsh) tool_selected dsh && ensure_dsh ;;
+        esac
+    done
+
+    stage_selected runtime && ensure_runtime
+    stage_selected multica && ensure_multica
+
+    [ -n "$DIST_TMP" ] && rm -rf "$DIST_TMP" 2>/dev/null
+
+    if [ "$failures" -gt 0 ]; then
+        log "==> 本轮完成，有 $failures 个步骤失败"
+        return 1
+    fi
+    log "==> 本轮完成，全部成功"
+    return 0
+}
+
+# 直接执行时运行 main；被 source 时只暴露函数（便于测试与复用）
+if [ "${BASH_SOURCE[0]:-$0}" = "$0" ]; then
+    main "$@"
+    exit $?
+fi

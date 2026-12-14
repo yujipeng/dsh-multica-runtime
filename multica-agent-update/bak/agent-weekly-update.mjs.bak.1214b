@@ -1,0 +1,1892 @@
+#!/usr/bin/env node
+/**
+ * agent-weekly-update.mjs — 跨平台（macOS / Linux / Windows）定时升级本地 agent 工具链
+ *
+ * 覆盖：reasonix / codex / claude / dsh（npm 全局安装）
+ *       dsh-multica-runtime（本地插件：安装、构建、注册、冒烟）
+ *       multica（CLI 安装/升级 + 自托管配置 + daemon 状态/启停）
+ *
+ * 与原 bash 脚本一致的约定：
+ *   - 日志写 ~/.local/state/weekly-update.log（Windows 为 %USERPROFILE%\.local\state）
+ *   - 单步失败只计数，不中断后续步骤；末尾有失败则 exit 1
+ *   - 代理默认不用；网络步骤直连失败且本机代理可达时，带代理重试一次
+ *   - 代理只注入子进程 env，绝不写入本进程 env，避免 daemon 继承（2026-09-23 教训）
+ *
+ * 调度方式：
+ *   macOS / Linux（crontab，每天 02:30）：
+ *     30 2 * * * /usr/bin/env node /path/to/agent-weekly-update.mjs
+ *   Windows（任务计划程序）：
+ *     schtasks /create /tn AgentWeeklyUpdate /tr "node C:\path\to\agent-weekly-update.mjs" /sc daily /st 02:30
+ *
+ * 用法：
+ *   node agent-weekly-update.mjs [--dry-run] [--only reasonix,codex,claude,dsh,runtime,multica]
+ *                               [--force-rebuild] [--help]
+ *
+ * 环境变量（均可选）：
+ *   PROXY_HTTP / PROXY_SOCKS   代理地址，默认 http://127.0.0.1:7890 / socks5://127.0.0.1:7891
+ *   DSH_MULTICA_RUNTIME        插件目录，优先级最高
+ *   MULTICA_PROFILE            默认 multica
+ */
+
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import net from 'node:net';
+
+// >>> AWU_RESOLVER_BEGIN（由 node tools/embed-resolver.mjs 生成，勿手改）
+const AWU_RESOLVER_SOURCE = [
+  "'use strict'",
+  "// DSH 版本解析器（无第三方依赖）。",
+  "//",
+  "// 存在的意义：npm 解析 semver 范围时会排除预发布版，",
+  "// `>=0.2.2-rc.1 <0.4.0` 只命中 0.2.2-rc.x；而 DSH 自己判定插件兼容性时用的是",
+  "// semver.satisfies(range, { includePrerelease: true })，0.3.0-rc.1 是合格的。",
+  "// 两边语义不一致，所以「跟随插件 peer 范围装 dsh」永远不会升到 0.3。",
+  "// 这里先把候选版本枚举出来，再按 DSH 的语义筛选，绝不能把这个范围直接交给 npm。",
+  "",
+  "const { createRequire } = require('node:module')",
+  "const fs = require('node:fs')",
+  "const crypto = require('node:crypto')",
+  "",
+  "// 内容指纹：单文件部署时用于缓存文件名，保证脚本更新后不会继续用旧副本。",
+  "// （踩过：缓存里留着旧解析器，新脚本的回滚参数被静默忽略。）",
+  "const RESOLVER_REVISION = crypto",
+  "  .createHash('sha256')",
+  "  .update(fs.readFileSync(__filename, 'utf8'))",
+  "  .digest('hex')",
+  "  .slice(0, 12)",
+  "",
+  "function loadSemver() {",
+  "  if (process.env.AWU_FORCE_FALLBACK === '1') return null",
+  "  const candidates = [",
+  "    process.env.AWU_SEMVER_ROOT,",
+  "    '/opt/homebrew/lib/node_modules/npm',",
+  "    '/usr/local/lib/node_modules/npm',",
+  "    '/usr/lib/node_modules/npm',",
+  "  ].filter(Boolean)",
+  "  for (const root of candidates) {",
+  "    try {",
+  "      return createRequire(root + '/').require('semver')",
+  "    } catch {",
+  "      // 换下一个位置",
+  "    }",
+  "  }",
+  "  return null",
+  "}",
+  "",
+  "const SEMVER = loadSemver()",
+  "",
+  "// ---------------------------------------------------------------------------",
+  "// 内置 semver 实现：与 node-semver 的 includePrerelease 语义逐位对齐",
+  "// （已用 2000+ 组真实版本/范围做过差分验证，见测试）",
+  "// ---------------------------------------------------------------------------",
+  "",
+  "function parse(v) {",
+  "  const m = /^v?(\\d+)\\.(\\d+)\\.(\\d+)(?:-([0-9A-Za-z.-]+))?(?:\\+[0-9A-Za-z.-]+)?$/.exec(String(v).trim())",
+  "  if (!m) return null",
+  "  return { major: +m[1], minor: +m[2], patch: +m[3], pre: m[4] ? m[4].split('.') : [] }",
+  "}",
+  "",
+  "function comparePre(a, b) {",
+  "  if (a.length === 0 && b.length === 0) return 0",
+  "  if (a.length === 0) return 1",
+  "  if (b.length === 0) return -1",
+  "  for (let i = 0; i < Math.max(a.length, b.length); i += 1) {",
+  "    const x = a[i]",
+  "    const y = b[i]",
+  "    if (x === undefined) return -1",
+  "    if (y === undefined) return 1",
+  "    const xn = /^\\d+$/.test(x)",
+  "    const yn = /^\\d+$/.test(y)",
+  "    if (xn && yn) {",
+  "      if (+x !== +y) return +x < +y ? -1 : 1",
+  "      continue",
+  "    }",
+  "    if (xn) return -1",
+  "    if (yn) return 1",
+  "    if (x !== y) return x < y ? -1 : 1",
+  "  }",
+  "  return 0",
+  "}",
+  "",
+  "function compare(a, b) {",
+  "  const pa = parse(a)",
+  "  const pb = parse(b)",
+  "  if (!pa || !pb) throw new Error(`invalid version: ${!pa ? a : b}`)",
+  "  for (const k of ['major', 'minor', 'patch']) if (pa[k] !== pb[k]) return pa[k] < pb[k] ? -1 : 1",
+  "  return comparePre(pa.pre, pb.pre)",
+  "}",
+  "",
+  "function str(p) {",
+  "  return `${p.major}.${p.minor}.${p.patch}${p.pre.length ? '-' + p.pre.join('.') : ''}`",
+  "}",
+  "",
+  "const isX = (s) => s === undefined || s === '' || s === '*' || s === 'x' || s === 'X'",
+  "const M = (major, minor, patch, pre) => ({ major, minor, patch, pre: pre || [] })",
+  "",
+  "// 解析可能省略段位的版本号：1 / 1.2 / 1.2.3 / 1.2.3-rc.1 / 1.2.x",
+  "function parsePartial(text) {",
+  "  const m = /^v?(\\d+|[xX*])(?:\\.(\\d+|[xX*]))?(?:\\.(\\d+|[xX*]))?(?:-([0-9A-Za-z.-]+))?(?:\\+[0-9A-Za-z.-]+)?$/.exec(String(text).trim())",
+  "  if (!m) return null",
+  "  const [, a, b, c, pre] = m",
+  "  return {",
+  "    major: isX(a) ? undefined : +a,",
+  "    minor: isX(b) ? undefined : +b,",
+  "    patch: isX(c) ? undefined : +c,",
+  "    pre: pre ? pre.split('.') : [],",
+  "    hasPre: pre !== undefined,",
+  "  }",
+  "}",
+  "",
+  "// 段位缺失时下界补 -0（node-semver：>=1.2 等价于 >=1.2.0-0）",
+  "function lowerBound(p) {",
+  "  const missing = p.minor === undefined || p.patch === undefined",
+  "  return M(p.major || 0, p.minor || 0, p.patch || 0, p.hasPre ? p.pre : missing ? ['0'] : [])",
+  "}",
+  "",
+  "// 段位缺失时上界是「下一段」再加 -0",
+  "function nextBoundary(p, part) {",
+  "  if (part === 'major') return M((p.major || 0) + 1, 0, 0, ['0'])",
+  "  if (part === 'minor') return M(p.major || 0, (p.minor || 0) + 1, 0, ['0'])",
+  "  return M(p.major || 0, p.minor || 0, (p.patch || 0) + 1, ['0'])",
+  "}",
+  "",
+  "function comparators(token) {",
+  "  const m = /^(>=|<=|>|<|=|\\^|~>|~)?\\s*(.*)$/.exec(token)",
+  "  const op = m[1] || ''",
+  "  const p = parsePartial(m[2])",
+  "  if (!p) throw new Error(`unsupported range token: ${token}`)",
+  "  if (p.major === undefined) return [] // * / x -> 无约束",
+  "  const lo = lowerBound(p)",
+  "  const patchMissing = p.patch === undefined",
+  "  const minorMissing = p.minor === undefined",
+  "  const wildcardUpper = () => {",
+  "    if (minorMissing) return nextBoundary(p, 'major')",
+  "    if (patchMissing) return nextBoundary(p, 'minor')",
+  "    return null",
+  "  }",
+  "  switch (op) {",
+  "    case '':",
+  "    case '=': {",
+  "      const hi = wildcardUpper()",
+  "      return hi",
+  "        ? [{ op: '>=', ver: str(lo) }, { op: '<', ver: str(hi) }]",
+  "        : [{ op: '=', ver: str(lo) }]",
+  "    }",
+  "    case '>': {",
+  "      // `>1.2` 展开成 `>=1.3.0-0`；`>1.2.3`（含预发布）保持严格大于",
+  "      const hi = wildcardUpper()",
+  "      return hi ? [{ op: '>=', ver: str(hi) }] : [{ op: '>', ver: str(lo) }]",
+  "    }",
+  "    case '>=':",
+  "      return [{ op: '>=', ver: str(lo) }]",
+  "    case '<':",
+  "      return [{ op: '<', ver: str(lo) }]",
+  "    case '<=': {",
+  "      const hi = wildcardUpper()",
+  "      return [{ op: '<', ver: str(hi || lo) }].map((c) => (hi ? c : { op: '<=', ver: str(lo) }))",
+  "    }",
+  "    case '^': {",
+  "      let hi",
+  "      if (minorMissing || p.major !== 0) hi = nextBoundary(p, 'major')",
+  "      else if (patchMissing) hi = nextBoundary(p, 'minor')",
+  "      else if (p.minor !== 0) hi = nextBoundary(p, 'minor')",
+  "      else hi = nextBoundary(p, 'patch')",
+  "      return [{ op: '>=', ver: str(lo) }, { op: '<', ver: str(hi) }]",
+  "    }",
+  "    case '~':",
+  "    case '~>': {",
+  "      const hi = minorMissing ? nextBoundary(p, 'major') : nextBoundary(p, 'minor')",
+  "      return [{ op: '>=', ver: str(lo) }, { op: '<', ver: str(hi) }]",
+  "    }",
+  "    default:",
+  "      throw new Error(`unsupported operator: ${op}`)",
+  "  }",
+  "}",
+  "",
+  "function test(version, op, ver) {",
+  "  const c = compare(version, ver)",
+  "  switch (op) {",
+  "    case '=': return c === 0",
+  "    case '>': return c > 0",
+  "    case '>=': return c >= 0",
+  "    case '<': return c < 0",
+  "    case '<=': return c <= 0",
+  "    default: throw new Error(`bad op ${op}`)",
+  "  }",
+  "}",
+  "",
+  "function satisfiesFallback(version, range) {",
+  "  if (!parse(version)) return false",
+  "  for (const group of String(range).split('||')) {",
+  "    const text = group.trim()",
+  "    if (text === '') continue",
+  "    let comps = []",
+  "    let ok = true",
+  "    const hyphen = /^(\\S+)\\s+-\\s+(\\S+)$/.exec(text)",
+  "    if (hyphen) {",
+  "      const lo = parsePartial(hyphen[1])",
+  "      const hi = parsePartial(hyphen[2])",
+  "      if (!lo || !hi) throw new Error(`invalid hyphen range: ${text}`)",
+  "      if (lo.major !== undefined) comps.push({ op: '>=', ver: str(lowerBound(lo)) })",
+  "      if (hi.major !== undefined) {",
+  "        comps.push(",
+  "          hi.patch === undefined",
+  "            ? { op: '<', ver: str(hi.minor === undefined ? nextBoundary(hi, 'major') : nextBoundary(hi, 'minor')) }",
+  "            : { op: '<=', ver: str(lowerBound(hi)) },",
+  "        )",
+  "      }",
+  "    } else {",
+  "      for (const token of text.replace(/(>=|<=|>|<|=|\\^|~)\\s+/g, '$1').split(/\\s+/).filter(Boolean)) {",
+  "        comps.push(...comparators(token))",
+  "      }",
+  "    }",
+  "    for (const c of comps) {",
+  "      if (!test(version, c.op, c.ver)) {",
+  "        ok = false",
+  "        break",
+  "      }",
+  "    }",
+  "    if (ok) return true",
+  "  }",
+  "  return false",
+  "}",
+  "",
+  "// ---------------------------------------------------------------------------",
+  "",
+  "const OPTS = { includePrerelease: true }",
+  "",
+  "function satisfies(version, range) {",
+  "  if (!parse(version)) return false",
+  "  if (SEMVER) return SEMVER.satisfies(version, range, OPTS)",
+  "  return satisfiesFallback(version, range)",
+  "}",
+  "",
+  "function compareVersions(a, b) {",
+  "  if (SEMVER) return SEMVER.compare(a, b)",
+  "  return compare(a, b)",
+  "}",
+  "",
+  "function sortDesc(list) {",
+  "  return [...list].sort((a, b) => compareVersions(b, a))",
+  "}",
+  "",
+  "function readJson(file, fallback) {",
+  "  try {",
+  "    return JSON.parse(fs.readFileSync(file, 'utf8'))",
+  "  } catch {",
+  "    return fallback",
+  "  }",
+  "}",
+  "",
+  "function writeJson(file, value) {",
+  "  fs.writeFileSync(file, JSON.stringify(value))",
+  "}",
+  "",
+  "// 插件约束：engines.dsh 单独生效（与 DSH 的判定顺序一致），否则取全部 dsh-* peer。",
+  "// 返回 '' 表示插件没有可用的声明（交给最新版兜底）。",
+  "function pluginRange(manifest) {",
+  "  if (!manifest || typeof manifest !== 'object') return ''",
+  "  const engines = manifest.engines && typeof manifest.engines === 'object' ? manifest.engines : {}",
+  "  if (typeof engines.dsh === 'string' && engines.dsh.trim()) return engines.dsh.trim()",
+  "  const peers = manifest.peerDependencies && typeof manifest.peerDependencies === 'object' ? manifest.peerDependencies : {}",
+  "  const ranges = []",
+  "  for (const key of Object.keys(peers)) {",
+  "    if (key !== '@deepseek-ai/dsh' && !key.startsWith('@deepseek-ai/dsh-')) continue",
+  "    const r = peers[key]",
+  "    if (['workspace:^', 'workspace:~', 'workspace:*'].includes(r)) return ''",
+  "    if (typeof r === 'string' && r.trim()) ranges.push(r.trim())",
+  "  }",
+  "  if (ranges.length === 0) return ''",
+  "  // 与 DSH 一致：每个 dsh-* peer 都必须成立",
+  "  return ranges.join(' ')",
+  "}",
+  "",
+  "// 与本机 node 版本比对。未声明 engines.node 视为不拦（npm 也不会拦）。",
+  "function nodeAdmits(nodeVersion, engines) {",
+  "  const range = engines && typeof engines === 'object' ? engines.node : undefined",
+  "  if (typeof range !== 'string' || !range.trim()) return true",
+  "  return satisfies(nodeVersion, range.trim())",
+  "}",
+  "",
+  "// 从 registry 的 packument 抽出需要的字段：",
+  "//   <versionsFile> = [\"0.2.2-rc.5\", ...]   <enginesFile> = {\"0.3.0-rc.1\":{\"node\":\"...\"}}",
+  "function cmdFromPackument(packumentPath, versionsPath, enginesPath) {",
+  "  const doc = readJson(packumentPath, null)",
+  "  if (!doc || typeof doc !== 'object') return 2",
+  "  const table = doc.versions && typeof doc.versions === 'object' ? doc.versions : {}",
+  "  const versions = Object.keys(table).filter((v) => parse(v))",
+  "  const engines = {}",
+  "  for (const v of versions) {",
+  "    const e = table[v] && table[v].engines",
+  "    if (e && typeof e === 'object' && typeof e.node === 'string') engines[v] = { node: e.node }",
+  "  }",
+  "  writeJson(versionsPath, versions)",
+  "  writeJson(enginesPath, engines)",
+  "  const latest = doc['dist-tags'] && doc['dist-tags'].latest",
+  "  process.stdout.write(typeof latest === 'string' ? latest : '')",
+  "  return 0",
+  "}",
+  "",
+  "// 版本稳定性分层：正式版 > rc > beta > alpha > 其它预发布。",
+  "// 为什么不能只按 semver 大小排：0.2.3-alpha.4 > 0.2.2-rc.5，但 alpha 是更不稳定的",
+  "// 早期预览，自动升级脚本把生产机从 rc 拖到 alpha 是错的。",
+  "function tier(version) {",
+  "  const p = parse(version)",
+  "  if (!p) return 9",
+  "  if (p.pre.length === 0) return 0",
+  "  const head = p.pre[0]",
+  "  if (head === 'rc') return 1",
+  "  if (head === 'beta') return 2",
+  "  if (head === 'alpha') return 3",
+  "  return 4",
+  "}",
+  "",
+  "// 按「先稳定层、再版本号」排序（高优先在前）",
+  "function sortByPreference(list) {",
+  "  return [...list].sort((a, b) => {",
+  "    const ta = tier(a)",
+  "    const tb = tier(b)",
+  "    if (ta !== tb) return ta - tb",
+  "    return compareVersions(b, a)",
+  "  })",
+  "}",
+  "",
+  "// 选出要安装的 dsh 版本。",
+  "//   range  插件声明的 dsh 范围（'' 表示没有声明 -> 跟随 latest 标签）",
+  "//   latest dist-tags.latest（range 为空时作为上界，避免越到更新的频道）",
+  "//   skip   逗号分隔的排除列表",
+  "//   below  只接受严格低于此版本（回滚用：绝不「回滚」到更新的预发布版）",
+  "// 输出：PICK <v> / NONE",
+  "function cmdPick(versionsPath, enginesPath, nodeVersion, range, latest, skip, below) {",
+  "  const all = readJson(versionsPath, [])",
+  "  const engines = readJson(enginesPath, {})",
+  "  if (!Array.isArray(all) || all.length === 0) {",
+  "    process.stdout.write('NONE')",
+  "    return",
+  "  }",
+  "  const excluded = new Set(String(skip || '').split(',').map((s) => s.trim()).filter(Boolean))",
+  "  const admits = (v) => {",
+  "    if (typeof v !== 'string' || !parse(v) || excluded.has(v)) return false",
+  "    // 回滚只往低版本走：装 0.3.0-rc.1 失败时不能「回滚」到更新的 0.3.0-rc.2，",
+  "    // 那是未经本机验证的前瞻版本，比失败本身更危险。",
+  "    if (below) {",
+  "      try {",
+  "        if (compareVersions(v, below) >= 0) return false",
+  "      } catch {",
+  "        return false",
+  "      }",
+  "    }",
+  "    if (range) {",
+  "      let ok = false",
+  "      try {",
+  "        ok = satisfies(v, range)",
+  "      } catch {",
+  "        ok = false",
+  "      }",
+  "      if (!ok) return false",
+  "    } else if (latest && compareVersions(v, latest) > 0) {",
+  "      return false",
+  "    }",
+  "    const e = engines[v]",
+  "    return e === undefined ? true : nodeAdmits(nodeVersion, e)",
+  "  }",
+  "",
+  "  const candidates = all.filter(admits)",
+  "  if (candidates.length === 0) {",
+  "    process.stdout.write('NONE')",
+  "    return",
+  "  }",
+  "  // 首次安装：优先维护者的 latest 标签（官方认可的当前通道），",
+  "  // 它被拒绝时再按稳定性分层往下找。",
+  "  if (!below && latest && candidates.includes(latest)) {",
+  "    process.stdout.write('PICK ' + latest)",
+  "    return",
+  "  }",
+  "  const [best] = sortByPreference(candidates)",
+  "  process.stdout.write('PICK ' + best)",
+  "}",
+  "",
+  "function cmdSat(version, range) {",
+  "  let ok = false",
+  "  try {",
+  "    ok = satisfies(version, range)",
+  "  } catch {",
+  "    ok = false",
+  "  }",
+  "  process.stdout.write(ok ? 'yes' : 'no')",
+  "}",
+  "",
+  "module.exports = {",
+  "  satisfies,",
+  "  compareVersions,",
+  "  sortDesc,",
+  "  pluginRange,",
+  "  nodeAdmits,",
+  "  readJson,",
+  "  parse,",
+  "  satisfiesFallback,",
+  "  tier,",
+  "  sortByPreference,",
+  "}",
+  "",
+  "if (require.main === module) {",
+  "  const [cmd, ...rest] = process.argv.slice(2)",
+  "  let code = 0",
+  "  try {",
+  "    if (cmd === 'range') process.stdout.write(pluginRange(readJson(rest[0], null)))",
+  "    else if (cmd === 'pick') cmdPick(rest[0], rest[1], rest[2], rest[3] || '', rest[4] || '', rest[5] || '', rest[6] || '')",
+  "    else if (cmd === 'packument') code = cmdFromPackument(rest[0], rest[1], rest[2])",
+  "    else if (cmd === 'sat') cmdSat(rest[0], rest[1] || '')",
+  "    else {",
+  "      process.stderr.write(`unknown command: ${cmd}\\n`)",
+  "      code = 2",
+  "    }",
+  "  } catch (err) {",
+  "    process.stderr.write(`resolver: ${err && err.message ? err.message : err}\\n`)",
+  "    code = 3",
+  "  }",
+  "  process.exitCode = code",
+  "}",
+].join('\n');
+
+/** 把内嵌解析器写到 dest（每次覆盖），便于单文件部署时使用 */
+function awuWriteResolver(dest) {
+  try {
+    fs.mkdirSync(path.dirname(dest), { recursive: true });
+    // 每次覆盖写：只写一次会在脚本升级后继续复用旧解析器，
+    // 使新逻辑（如回滚方向）被静默忽略。
+    fs.writeFileSync(dest, AWU_RESOLVER_SOURCE + '\n', 'utf8');
+    return true;
+  } catch {
+    return false;
+  }
+}
+// <<< AWU_RESOLVER_END
+
+import { spawn, spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+
+// ---------------------------------------------------------------------------
+// 常量与平台映射
+// ---------------------------------------------------------------------------
+
+const IS_WIN = process.platform === 'win32';
+const HOME = os.homedir();
+
+// 默认安装前缀：~/.local
+//   POSIX  : npm --prefix ~/.local -> 可执行文件在 ~/.local/bin
+//   Windows: npm --prefix %USERPROFILE%\.local -> .cmd shim 直接落在前缀根目录
+const LOCAL_PREFIX = path.join(HOME, '.local');
+const LOCAL_BIN = IS_WIN ? LOCAL_PREFIX : path.join(LOCAL_PREFIX, 'bin');
+const LOG_DIR = path.join(LOCAL_PREFIX, 'state');
+const LOG_FILE = path.join(LOG_DIR, 'weekly-update.log');
+
+const NPM_REGISTRY = 'https://registry.npmmirror.com/';
+const PROXY_HTTP = process.env.PROXY_HTTP || 'http://127.0.0.1:7890';
+const PROXY_SOCKS = process.env.PROXY_SOCKS || 'socks5://127.0.0.1:7891';
+const PROXY_PORT = Number((PROXY_HTTP.match(/:(\d+)\s*$/) || [])[1] || 7890);
+
+const MULTICA_PROFILE = process.env.MULTICA_PROFILE || 'multica';
+const MULTICA_SERVER_URL = 'https://mica.os-uat.tcredit.com';
+const MULTICA_INSTALL_SH =
+  'https://raw.githubusercontent.com/multica-ai/multica/main/scripts/install.sh';
+const MULTICA_INSTALL_PS1 =
+  'https://raw.githubusercontent.com/multica-ai/multica/main/scripts/install.ps1';
+const RUNTIME_REPO = 'https://github.com/yujipeng/dsh-multica-runtime';
+
+// dsh 频道配置（与本目录 bash 脚本一致，可用环境变量覆盖）。
+// 为什么不硬编码 @latest / @next：插件 ~/dsh-multica-runtime 的 engines.dsh 是
+// ">=0.2.2-rc.1 <0.4.0"，DSH 判定兼容时用 includePrerelease 语义（0.3.0-rc.1 合格），
+// 而 npm 解析同一范围会排除预发布版（只命中 0.2.2-rc.x）。把范围直接交给 npm
+// 永远升不到 0.3，所以这里枚举版本后自己筛。
+const DSH_PKG = process.env.DSH_NPM_PACKAGE || '@deepseek-ai/dsh';
+const DSH_VERSION = process.env.DSH_VERSION || '';
+const DSH_VERSION_TAG = process.env.DSH_VERSION_TAG || '';
+const DSH_ALLOW_SCRIPTS = process.env.DSH_ALLOW_SCRIPTS ||
+  '@deepseek-ai/dsh-subprocess-local,koffi,node-pty,protobufjs';
+
+const PROXY_KEYS = [
+  'https_proxy', 'http_proxy', 'all_proxy',
+  'HTTPS_PROXY', 'HTTP_PROXY', 'ALL_PROXY',
+  'no_proxy', 'NO_PROXY',
+];
+
+// 四个 npm 管理的工具；pkg 与需求 2~5 一致。
+//
+// 已知取舍（2026-09-23 教训）：dsh 曾用 @next 规避「CLI 旧版 + 子包新版」的混合
+// 依赖树（症状：dsh 完整加载 STARTUP_FAILED / cannot create effect on inactive
+// context）。现按需求 5 统一使用默认 tag；若该问题复现，runtime 段的
+// `dsh --profile multica --list-models` 冒烟会失败，并打印全局 dsh 与本地
+// dsh-agent 的版本诊断（两者不在同一 0.1.5.* 频道即说明子包已跑到 CLI 前面），
+// 据此判断是否需要临时改回 @next。
+// dsh 不在此列：它的版本必须匹配插件 engines.dsh，走 ensureDsh 单独处理
+const NPM_TOOLS = [
+  { name: 'reasonix', pkg: 'reasonix', timeoutMs: 600000 },
+  { name: 'codex', pkg: '@openai/codex', timeoutMs: 600000 },
+  { name: 'claude', pkg: '@anthropic-ai/claude-code', timeoutMs: 600000 },
+];
+
+const opts = {
+  dryRun: false,
+  only: null,          // Set<string> | null
+  forceRebuild: false,
+  help: false,
+};
+
+let failures = 0;
+// 本轮临时目录（registry 快照等）
+const DIST_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'awu-'));
+// dsh 实际装上的版本是否偏离插件范围（供 runtime 段判断）
+let DSH_RANGE_MISMATCH = false;
+let proxyAvailable = false;
+let npmMissingReported = false;
+
+// ---------------------------------------------------------------------------
+// 基础工具函数
+// ---------------------------------------------------------------------------
+
+function ts() {
+  const d = new Date();
+  const p = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ` +
+         `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+}
+
+function log(msg) {
+  const line = `[${ts()}] ${msg}`;
+  process.stdout.write(line + '\n');
+  try {
+    fs.appendFileSync(LOG_FILE, line + '\n');
+  } catch {
+    // 日志目录不可写时不影响主流程
+  }
+}
+
+function expandHome(p) {
+  if (!p) return p;
+  if (p === '~') return HOME;
+  if (p.startsWith('~/') || p.startsWith('~\\')) return path.join(HOME, p.slice(2));
+  return p;
+}
+
+function realpathSafe(p) {
+  try {
+    return fs.realpathSync.native(p);
+  } catch {
+    try {
+      return fs.realpathSync(p);
+    } catch {
+      return p;
+    }
+  }
+}
+
+function isInside(child, parent) {
+  if (!child || !parent) return false;
+  const rel = path.relative(path.resolve(parent), path.resolve(child));
+  return Boolean(rel) && !rel.startsWith('..') && !path.isAbsolute(rel);
+}
+
+function dirHasEntries(p) {
+  try {
+    return fs.readdirSync(p).length > 0;
+  } catch {
+    return false;
+  }
+}
+
+function canWriteDir(dir) {
+  try {
+    fs.accessSync(dir, fs.constants.W_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** 默认执行环境：剔除所有代理变量，保证「默认直连」 */
+function baseEnv() {
+  const env = { ...process.env };
+  for (const key of PROXY_KEYS) delete env[key];
+  return env;
+}
+
+/** 代理环境：仅注入到子进程，不修改 process.env */
+function proxyEnv() {
+  return {
+    ...baseEnv(),
+    https_proxy: PROXY_HTTP,
+    http_proxy: PROXY_HTTP,
+    all_proxy: PROXY_SOCKS,
+    HTTPS_PROXY: PROXY_HTTP,
+    HTTP_PROXY: PROXY_HTTP,
+    ALL_PROXY: PROXY_SOCKS,
+  };
+}
+
+function firstLine(text) {
+  return String(text || '').trim().split(/\r?\n/)[0].trim();
+}
+
+function cmdLine(cmd, args = []) {
+  const quote = (a) => (/[\s"]/.test(a) ? JSON.stringify(a) : a);
+  return [cmd, ...args].map(quote).join(' ');
+}
+
+// ---------------------------------------------------------------------------
+// PATH 探测（which 自实现，跨平台）
+// ---------------------------------------------------------------------------
+
+function isExecutableFile(p) {
+  try {
+    const st = fs.statSync(p);
+    if (!st.isFile()) return false;
+    if (!IS_WIN) fs.accessSync(p, fs.constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function binExtensions() {
+  if (!IS_WIN) return [''];
+  const fromEnv = (process.env.PATHEXT || '.COM;.EXE;.BAT;.CMD').split(';').filter(Boolean);
+  // 空扩展名放最后，兼容无后缀的 sh 风格 shim
+  return [...fromEnv, ''];
+}
+
+/** 在 PATH 中查找命令，返回绝对路径或 null */
+function which(cmd) {
+  if (!cmd) return null;
+  if (path.isAbsolute(cmd)) return isExecutableFile(cmd) ? cmd : null;
+  const dirs = (process.env.PATH || '').split(path.delimiter).filter(Boolean);
+  const exts = binExtensions();
+  for (const dir of dirs) {
+    for (const ext of exts) {
+      const candidate = path.join(dir, cmd + ext);
+      if (isExecutableFile(candidate)) return candidate;
+    }
+  }
+  return null;
+}
+
+/** 保证 ~/.local/bin（Windows 为 ~/.local）在 PATH 最前，便于命中用户目录版 */
+function ensureLocalBinOnPath() {
+  const dirs = (process.env.PATH || '').split(path.delimiter).filter(Boolean);
+  if (!dirs.includes(LOCAL_BIN)) {
+    process.env.PATH = [LOCAL_BIN, ...dirs].join(path.delimiter);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 进程执行：超时、输出 tee、Windows .cmd 支持
+// ---------------------------------------------------------------------------
+
+function winQuote(arg) {
+  return /[\s"]/.test(arg) ? `"${arg.replace(/"/g, '\\"')}"` : arg;
+}
+
+function spawnArgsFor(cmd, args) {
+  if (IS_WIN && /\.(cmd|bat)$/i.test(cmd)) {
+    const comspec = process.env.ComSpec || 'cmd.exe';
+    const line = [winQuote(cmd), ...args.map(winQuote)].join(' ');
+    return [comspec, ['/d', '/s', '/c', line]];
+  }
+  return [cmd, args];
+}
+
+function killTree(child, hard = false) {
+  if (!child || !child.pid) return;
+  try {
+    if (IS_WIN) {
+      spawnSync('taskkill', ['/pid', String(child.pid), '/T', '/F'], {
+        windowsHide: true,
+        stdio: 'ignore',
+      });
+    } else {
+      process.kill(-child.pid, hard ? 'SIGKILL' : 'SIGTERM');
+    }
+  } catch {
+    try {
+      child.kill(hard ? 'SIGKILL' : 'SIGTERM');
+    } catch {
+      // 进程已退出
+    }
+  }
+}
+
+/**
+ * 异步执行命令。
+ * @returns {Promise<{code:number, stdout:string, stderr:string, timedOut?:boolean, skipped?:boolean}>}
+ */
+function run(cmd, args = [], options = {}) {
+  const {
+    timeoutMs = 600000,
+    env,
+    cwd,
+    capture = false,
+    stdin = 'inherit',
+  } = options;
+
+  const printable = cmdLine(cmd, args);
+  if (opts.dryRun) {
+    log(`[dry-run] ${printable}`);
+    return Promise.resolve({ code: 0, stdout: '', stderr: '', skipped: true });
+  }
+
+  log(`$ ${printable}`);
+  return new Promise((resolve) => {
+    let stdout = '';
+    let stderr = '';
+    let timedOut = false;
+    let settled = false;
+
+    const [realCmd, realArgs] = spawnArgsFor(cmd, args);
+    let child;
+    try {
+      child = spawn(realCmd, realArgs, {
+        cwd,
+        env: env || baseEnv(),
+        stdio: [stdin, 'pipe', 'pipe'],
+        windowsHide: true,
+        // POSIX 用独立进程组，超时可整组杀掉（npm/pnpm 会派生孙进程）
+        detached: !IS_WIN,
+      });
+    } catch (err) {
+      resolve({ code: -1, stdout: '', stderr: err.message });
+      return;
+    }
+
+    const tee = (chunk, isErr) => {
+      const text = chunk.toString();
+      if (isErr) stderr += text;
+      else stdout += text;
+      if (!capture) (isErr ? process.stderr : process.stdout).write(text);
+      try {
+        fs.appendFileSync(LOG_FILE, text);
+      } catch {
+        // 忽略日志写失败
+      }
+    };
+
+    child.stdout.on('data', (c) => tee(c, false));
+    child.stderr.on('data', (c) => tee(c, true));
+
+    let timer = null;
+    if (timeoutMs > 0) {
+      timer = setTimeout(() => {
+        timedOut = true;
+        killTree(child);
+        // 宽限期后再强杀一次
+        setTimeout(() => killTree(child, true), 3000).unref();
+      }, timeoutMs);
+    }
+
+    const finish = (code, err) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      if (err && !stderr) stderr = err.message;
+      if (timedOut) log(`!! 命令超时(${timeoutMs}ms): ${printable}`);
+      // 超时视为失败：部分 CLI 捕获 SIGTERM 后会以 0 退出，不能只看 close code
+      resolve({ code: timedOut ? -1 : code, stdout, stderr, timedOut });
+    };
+
+    child.on('error', (err) => finish(-1, err));
+    child.on('close', (code) => finish(code === null ? -1 : code));
+  });
+}
+
+/** 同步执行（仅用于读取版本/prefix 等短命令） */
+function syncRun(cmd, args = [], timeoutMs = 15000) {
+  const [realCmd, realArgs] = spawnArgsFor(cmd, args);
+  const r = spawnSync(realCmd, realArgs, {
+    encoding: 'utf8',
+    timeout: timeoutMs,
+    env: baseEnv(),
+    windowsHide: true,
+  });
+  return {
+    code: r.status === null ? -1 : r.status,
+    stdout: r.stdout || '',
+    stderr: r.stderr || '',
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 代理探测 + 网络重试
+// ---------------------------------------------------------------------------
+
+function probePort(port, timeoutMs = 800) {
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = (ok) => {
+      if (done) return;
+      done = true;
+      socket.destroy();
+      resolve(ok);
+    };
+    const socket = net.connect({ host: '127.0.0.1', port });
+    socket.setTimeout(timeoutMs);
+    socket.once('connect', () => finish(true));
+    socket.once('timeout', () => finish(false));
+    socket.once('error', () => finish(false));
+  });
+}
+
+async function detectProxy() {
+  proxyAvailable = await probePort(PROXY_PORT);
+  log(proxyAvailable
+    ? `==> 代理可用: ${PROXY_HTTP}（默认直连，网络步骤失败时才使用）`
+    : `==> 代理不可达: ${PROXY_HTTP}（全部直连）`);
+  return proxyAvailable;
+}
+
+/**
+ * 网络步骤按需代理：先直连；失败且代理可用时带代理重试一次。
+ * fn 接收一个 env，用于传给 run()。
+ */
+async function withProxyRetry(fn, label) {
+  const first = await fn(baseEnv());
+  if (first.code === 0) return first;
+
+  if (!proxyAvailable) {
+    log(`!! ${label} 直连失败，且无可用代理，跳过重试`);
+    return first;
+  }
+
+  log(`!! ${label} 直连失败，改用代理 ${PROXY_HTTP} 重试一次`);
+  const second = await fn(proxyEnv());
+  if (second.code !== 0) log(`!! ${label} 带代理重试仍失败`);
+  return second;
+}
+
+// ---------------------------------------------------------------------------
+// 版本读取
+// ---------------------------------------------------------------------------
+
+function versionOf(name) {
+  const bin = which(name);
+  if (!bin) return null;
+  const r = syncRun(bin, ['--version'], 20000);
+  const out = firstLine(r.stdout) || firstLine(r.stderr);
+  return out || null;
+}
+
+// ---------------------------------------------------------------------------
+// 参数与环境诊断
+// ---------------------------------------------------------------------------
+
+function printHelp() {
+  const text = `用法: node agent-weekly-update.mjs [选项]
+
+选项:
+  --dry-run          只打印将要执行的命令与目标前缀，不做任何修改
+  --only <阶段>      只执行指定阶段，逗号分隔: reasonix,codex,claude,dsh,npm,runtime,multica
+  --force-rebuild    强制重装 dsh-multica-runtime 依赖并重新 build
+  --help, -h         显示本帮助
+
+阶段顺序: reasonix -> codex -> claude -> dsh -> runtime -> multica
+日志文件: ${LOG_FILE}
+
+调度示例:
+  macOS/Linux: 30 2 * * * /usr/bin/env node ${path.resolve(process.argv[1] || '')}
+  Windows    : schtasks /create /tn AgentWeeklyUpdate /tr "node ${path.resolve(process.argv[1] || '')}" /sc daily /st 02:30
+`;
+  process.stdout.write(text);
+}
+
+function parseArgs(argv) {
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === '--dry-run') {
+      opts.dryRun = true;
+    } else if (arg === '--force-rebuild') {
+      opts.forceRebuild = true;
+    } else if (arg === '--help' || arg === '-h') {
+      opts.help = true;
+    } else if (arg === '--only') {
+      const value = argv[i + 1] || '';
+      i += 1;
+      const set = new Set(value.split(',').map((s) => s.trim()).filter(Boolean));
+      opts.only = set.size > 0 ? set : null;
+    } else {
+      log(`!! 未知参数: ${arg}（使用 --help 查看用法）`);
+    }
+  }
+}
+
+/** --only 是否选中某阶段；npm 组可用 'npm' 或具体工具名 */
+function selectedStage(stage) {
+  if (!opts.only) return true;
+  return opts.only.has(stage);
+}
+
+function selectedTool(toolName) {
+  if (!opts.only) return true;
+  return opts.only.has(toolName) || opts.only.has('npm');
+}
+
+let cachedGlobalPrefix;
+
+function getNpmGlobalPrefix(force = false) {
+  if (!force && cachedGlobalPrefix !== undefined) return cachedGlobalPrefix;
+  const npm = which('npm');
+  if (!npm) {
+    cachedGlobalPrefix = null;
+    return null;
+  }
+  const r = syncRun(npm, ['prefix', '-g'], 20000);
+  const line = r.code === 0
+    ? String(r.stdout).trim().split(/\r?\n/).filter(Boolean).pop()
+    : '';
+  cachedGlobalPrefix = line ? path.resolve(line) : null;
+  return cachedGlobalPrefix;
+}
+
+async function diagnose() {
+  log('==> 环境诊断');
+  const major = Number(String(process.versions.node).split('.')[0]);
+  log(`    平台: ${process.platform}/${process.arch} | node ${process.versions.node}`);
+  if (major < 18) {
+    log('!! 需要 Node.js >= 18，当前版本过低，退出');
+    process.exit(1);
+  }
+
+  const npm = which('npm');
+  log(`    npm: ${npm ? `${npm} (${firstLine(syncRun(npm, ['-v'], 20000).stdout)})` : '未找到'}`);
+  log(`    npm 全局 prefix: ${getNpmGlobalPrefix() || '未知'}`);
+  log(`    git: ${which('git') || '未找到'}`);
+  log(`    pnpm: ${which('pnpm') || '未找到'}`);
+  log(`    安装前缀: ${LOCAL_PREFIX}`);
+
+  for (const tool of NPM_TOOLS) {
+    const bin = which(tool.name);
+    if (!bin) {
+      log(`    ${tool.name}: 未安装`);
+    } else {
+      const ver = versionOf(tool.name);
+      log(`    ${tool.name}: ${realpathSafe(bin)}${ver ? ` (${ver})` : ''}`);
+    }
+  }
+
+  const multica = which('multica');
+  log(`    multica: ${multica ? `${realpathSafe(multica)}${versionOf('multica') ? ` (${versionOf('multica')})` : ''}` : '未安装'}`);
+
+  if (!npm) {
+    log('!! 未找到 npm：npm 工具、pnpm 与 multica 的安装步骤将无法执行');
+  }
+  if (!which('git')) {
+    log('!! 未找到 git：dsh-multica-runtime 不存在时无法 clone');
+  }
+}
+
+// ---------------------------------------------------------------------------
+// npm 工具：按需安装 / 原地升级 / 接管命令路径（需求 1.1、2~5）
+// ---------------------------------------------------------------------------
+
+function npmGlobalNodeModules(prefix) {
+  return IS_WIN ? path.join(prefix, 'node_modules') : path.join(prefix, 'lib', 'node_modules');
+}
+
+function isNpmManaged(real, prefix) {
+  return Boolean(real && prefix && isInside(real, npmGlobalNodeModules(prefix)));
+}
+
+/** 默认安装前缀下，该工具的可执行文件落点 */
+function localBinFor(name) {
+  return IS_WIN ? path.join(LOCAL_PREFIX, `${name}.cmd`) : path.join(LOCAL_BIN, name);
+}
+
+/**
+ * 决定安装方式：
+ *   fresh    未安装            -> 装到 ~/.local
+ *   in-place 已由 npm 管理     -> 用原 npm 全局 prefix 原地升级
+ *   takeover 已安装但非 npm    -> 装到 ~/.local，并接管原命令路径
+ */
+function decideInstallPlan(name) {
+  const existing = which(name);
+  const real = existing ? realpathSafe(existing) : null;
+  const globalPrefix = getNpmGlobalPrefix();
+  if (!existing) {
+    return { mode: 'fresh', prefix: LOCAL_PREFIX, existing: null, real: null, globalPrefix };
+  }
+  if (isNpmManaged(real, globalPrefix)) {
+    return { mode: 'in-place', prefix: globalPrefix, existing, real, globalPrefix };
+  }
+  // 已由本脚本装到默认前缀（~/.local 自身也是 npm prefix）
+  if (isNpmManaged(real, LOCAL_PREFIX)) {
+    return { mode: 'in-place', prefix: LOCAL_PREFIX, existing, real, globalPrefix };
+  }
+  return { mode: 'takeover', prefix: LOCAL_PREFIX, existing, real, globalPrefix };
+}
+
+/**
+ * 非 npm 安装（原生安装器、Homebrew、standalone）被 npm 版接管：
+ * 把原命令路径改指向新装命令，保证 PATH 里实际执行的是新版。
+ */
+async function takeoverCommand(name, oldPath) {
+  const newBin = localBinFor(name);
+  if (!oldPath || path.resolve(oldPath) === path.resolve(newBin)) return;
+
+  const action = `接管 ${name}: ${oldPath} -> ${newBin}`;
+  if (opts.dryRun) {
+    log(`[dry-run] ${action}`);
+    return;
+  }
+
+  if (IS_WIN) {
+    if (!canWriteDir(path.dirname(oldPath))) {
+      log(`!! 无法写 ${path.dirname(oldPath)}，未接管；请确保 ${LOCAL_PREFIX} 在 PATH 最前`);
+      return;
+    }
+    // npm 的 .cmd shim 依赖自身目录定位 node_modules，必须转发而不是复制
+    fs.writeFileSync(oldPath, `@ECHO OFF\r\nCALL "${newBin}" %*\r\n`, 'utf8');
+    log(`==> ${action}`);
+    return;
+  }
+
+  if (!canWriteDir(path.dirname(oldPath))) {
+    log(`!! 无法写 ${path.dirname(oldPath)}，未接管；请确保 ${LOCAL_BIN} 在 PATH 最前`);
+    return;
+  }
+
+  try {
+    const st = fs.lstatSync(oldPath);
+    if (st.isDirectory()) {
+      log(`!! ${oldPath} 是目录，跳过接管`);
+      return;
+    }
+    fs.unlinkSync(oldPath);
+    fs.symlinkSync(newBin, oldPath);
+    log(`==> ${action}`);
+  } catch (err) {
+    log(`!! 接管失败 ${oldPath}: ${err.message}`);
+  }
+}
+
+function ensureNpmToolUnavailableNotice() {
+  if (npmMissingReported) return;
+  npmMissingReported = true;
+  failures += 1;
+  log('!! 未找到 npm：跳过所有 npm 工具');
+}
+
+async function ensureNpmTool(tool) {
+  const npm = which('npm');
+  if (!npm) {
+    ensureNpmToolUnavailableNotice();
+    return;
+  }
+
+  const plan = decideInstallPlan(tool.name);
+  const before = plan.existing ? versionOf(tool.name) : null;
+
+  log(`==> ${tool.name} 安装方式=${plan.mode}，prefix=${plan.prefix}`);
+  if (plan.existing) log(`    现有命令: ${plan.existing} -> ${plan.real}`);
+
+  const install = (prefix) => withProxyRetry(
+    (env) => run(
+      npm,
+      ['install', '-g', tool.pkg, `--registry=${NPM_REGISTRY}`, `--prefix=${prefix}`],
+      { env, timeoutMs: tool.timeoutMs },
+    ),
+    `npm install -g ${tool.pkg}`,
+  );
+
+  let prefix = plan.prefix;
+  let mode = plan.mode;
+  let result = await install(prefix);
+
+  if (result.code !== 0 && mode === 'in-place') {
+    log(`!! 全局 prefix 写入失败，回退到 ${LOCAL_PREFIX}`);
+    prefix = LOCAL_PREFIX;
+    mode = 'takeover';
+    result = await install(prefix);
+  }
+
+  if (result.code !== 0) {
+    failures += 1;
+    log(`!! ${tool.name} 安装失败(退出码 ${result.code})`);
+    return;
+  }
+
+  // npm 偶发丢失 bin 链接：命令不在 PATH 就重装一次
+  if (!which(tool.name)) {
+    log(`!! ${tool.name} 命令在安装后丢失，自动重装一次`);
+    result = await install(prefix);
+    if (result.code !== 0 || !which(tool.name)) {
+      failures += 1;
+      log(`!! ${tool.name} 重装失败`);
+      return;
+    }
+  }
+
+  if (mode === 'takeover') {
+    await takeoverCommand(tool.name, plan.existing);
+  }
+
+  const after = versionOf(tool.name);
+  log(`==> ${tool.name} 版本: ${before || '(未安装)'} -> ${after || '(未知)'}` +
+      `（命令 ${which(tool.name) || '未找到'}）`);
+}
+
+// ---------------------------------------------------------------------------
+// dsh：按「插件范围 + 本机 node」自动选版，失败回滚
+// ---------------------------------------------------------------------------
+//
+// 与其它 npm 工具不同，dsh 不能简单装最新版：必须落在插件声明的 engines.dsh 范围
+// 内，否则 dsh plugin add 会被直接拒装（实测报 incompatible with dsh ...），同时还要
+// 满足该版本自己的 engines.node（0.3.0-rc.1 要 node ^24.22.3 || >=26.13.1）。
+
+/** 解析器落点：显式 AWU_RESOLVER > 同目录 tools/ > 内嵌副本解出的缓存 */
+let resolverPathCache;
+function resolverPath() {
+  if (resolverPathCache !== undefined) return resolverPathCache;
+  const explicit = process.env.AWU_RESOLVER;
+  if (explicit && fs.existsSync(explicit)) {
+    resolverPathCache = explicit;
+    return resolverPathCache;
+  }
+  try {
+    const here = path.dirname(fileURLToPath(import.meta.url));
+    const sibling = path.join(here, 'tools', 'dsh-version-resolver.cjs');
+    if (fs.existsSync(sibling)) {
+      resolverPathCache = sibling;
+      return resolverPathCache;
+    }
+  } catch {
+    // 继续走内嵌副本
+  }
+  // 单文件部署：把内嵌副本写到缓存目录（只写一次）
+  const cacheDir = path.join(process.env.XDG_CACHE_HOME || path.join(HOME, '.cache'), 'agent-weekly-update');
+  const cached = path.join(cacheDir, 'dsh-version-resolver.cjs');
+  if (awuWriteResolver(cached)) {
+    resolverPathCache = cached;
+    return resolverPathCache;
+  }
+  resolverPathCache = null;
+  return null;
+}
+
+/** 当前全局 dsh 版本（取不到返回 null） */
+function dshVersion() {
+  const bin = which('dsh');
+  if (!bin) return null;
+  const out = firstLine(syncRun(bin, ['--version'], 20000).stdout);
+  const m = out.match(/\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?/);
+  return m ? m[0] : out || null;
+}
+
+/** 插件声明的 dsh 范围（读不到返回 ''） */
+function pluginDshRange(dir) {
+  if (!dir || !fs.existsSync(path.join(dir, 'package.json'))) return '';
+  const rp = resolverPath();
+  if (!rp) return '';
+  const r = syncRun(process.execPath, [rp, 'range', path.join(dir, 'package.json')], 20000);
+  return r.code === 0 ? firstLine(r.stdout) : '';
+}
+
+/** 用与 DSH 相同的语义判断 version 是否落在 range 内 */
+function satisfiesDsh(version, range) {
+  if (!version || !range) return true;
+  const rp = resolverPath();
+  if (!rp) return true; // 判定不了就不阻断
+  const r = syncRun(process.execPath, [rp, 'sat', version, range], 20000);
+  return firstLine(r.stdout) === 'yes';
+}
+
+/** 拉 registry packument，落成 versions/engines 两个文件；返回 dist-tags.latest */
+async function fetchPackument(outDir) {
+  const encoded = DSH_PKG.replace('/', '%2F');
+  const url = `${NPM_REGISTRY.replace(/\/+$/, '')}/${encoded}`;
+  const file = path.join(outDir, 'packument.json');
+  fs.mkdirSync(outDir, { recursive: true });
+  if (opts.dryRun) log(`[dry-run] GET ${url}`);
+
+  // dry-run 也真的去查：只有查到版本，--dry-run 才能回答「会装哪个版本」。
+  // run() 在 dry-run 下会跳过命令，所以这里用同步执行。
+  const fetchOnce = async (env) => (opts.dryRun
+    ? { code: syncRun('curl', ['-fsSL', '--max-time', '120', url, '-o', file], 150000).code, stdout: '', stderr: '' }
+    : run('curl', ['-fsSL', '--max-time', '120', url, '-o', file], {
+      env, timeoutMs: 150000, capture: true,
+    }));
+  let r = await fetchOnce(baseEnv());
+  if (r.code !== 0 && proxyAvailable) {
+    log(`!! registry 直连失败，改用代理 ${PROXY_HTTP} 重试`);
+    r = await fetchOnce(proxyEnv());
+  }
+  if (r.code !== 0) return null;
+
+  const rp = resolverPath();
+  if (!rp) return null;
+  const parsed = syncRun(process.execPath, [
+    rp, 'packument', file, path.join(outDir, 'versions.json'), path.join(outDir, 'engines.json'),
+  ], 30000);
+  if (parsed.code !== 0) return null;
+  return firstLine(parsed.stdout) || null;
+}
+
+/** 选一个版本；无法判定返回 null */
+function pickDshVersion(snapDir, range, latest, skip, below) {
+  const rp = resolverPath();
+  if (!rp) return null;
+  const versionsFile = path.join(snapDir, 'versions.json');
+  if (!fs.existsSync(versionsFile)) return null;
+  const r = syncRun(process.execPath, [
+    rp, 'pick', versionsFile, path.join(snapDir, 'engines.json'),
+    process.versions.node, range || '', latest || '', skip || '', below || '',
+  ], 30000);
+  const out = firstLine(r.stdout);
+  return out.startsWith('PICK ') ? out.slice(5) : null;
+}
+
+/** 安装指定 dsh 版本 */
+function dshInstall(version, prefix) {
+  return withProxyRetry(
+    (env) => run('npm', [
+      'install', '-g', `${DSH_PKG}@${version}`,
+      `--registry=${NPM_REGISTRY}`, `--prefix=${prefix}`,
+      `--allow-scripts=${DSH_ALLOW_SCRIPTS}`,
+    ], { env, timeoutMs: 900000 }),
+    `npm install -g ${DSH_PKG}@${version}`,
+  );
+}
+
+async function ensureDsh() {
+  if (!which('npm')) {
+    ensureNpmToolUnavailableNotice();
+    return;
+  }
+  if (!process.versions.node) {
+    failures += 1;
+    log('!! 未找到 node，无法解析 dsh 版本，跳过 dsh');
+    return;
+  }
+  const rp = resolverPath();
+  if (!rp) {
+    failures += 1;
+    log('!! 无法准备 dsh 版本解析器（tools/dsh-version-resolver.cjs 缺失且内嵌副本写不出）');
+    return;
+  }
+
+  const runtimeDir = resolveRuntimeDir();
+  const range = pluginDshRange(runtimeDir);
+  const before = dshVersion();
+  log(range
+    ? `==> 插件 ${runtimeDir} 要求 dsh: ${range}（当前 ${before || '未安装'}，node ${process.versions.node}）`
+    : `==> 未读到插件引擎范围（插件目录缺失或未声明），将跟随 latest（当前 ${before || '未安装'}）`);
+
+  const plan = decideInstallPlan('dsh');
+  const snapshot = path.join(DIST_DIR, 'snapshot');
+
+  // 解析目标版本：DSH_VERSION 钉死 > dist-tag > 自动挑选
+  let target = null;
+  let latest = '';
+  if (DSH_VERSION) {
+    target = DSH_VERSION;
+    log(`==> dsh 版本由 DSH_VERSION 指定: ${target}`);
+  } else if (DSH_VERSION_TAG) {
+    const r = syncRun(which('npm') || 'npm', [
+      'view', `${DSH_PKG}@${DSH_VERSION_TAG}`, 'version', `--registry=${NPM_REGISTRY}`,
+    ], 60000);
+    const m = firstLine(r.stdout).match(/\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?/);
+    if (m) {
+      target = m[0];
+      latest = m[0];
+      log(`==> dsh 版本来自 dist-tag ${DSH_VERSION_TAG}: ${target}`);
+    } else {
+      log(`!! 读取 dist-tag ${DSH_VERSION_TAG} 失败，改为自动解析`);
+    }
+  }
+
+  if (!target) {
+    latest = (await fetchPackument(snapshot)) || '';
+    if (!latest) {
+      log('!! 拉取 registry 版本列表失败，回退为装 latest');
+      target = 'latest';
+    } else {
+      target = pickDshVersion(snapshot, range, latest, '');
+      if (!target) {
+        failures += 1;
+        log('!! 没有同时满足插件范围与 node 要求的 dsh 版本');
+        if (range) log(`    插件要求: engines.dsh=${range}`);
+        log(`    本机 node: ${process.versions.node}（可升级 node，或用 DSH_VERSION 指定）`);
+        return;
+      }
+      log(`==> 选定 dsh ${target}（插件范围 ${range || '未声明'}；latest=${latest}；node=${process.versions.node}）`);
+    }
+  }
+
+  if (opts.dryRun) {
+    log(`[dry-run] 将执行: npm install -g ${DSH_PKG}@${target} --prefix=${plan.prefix} --allow-scripts=${DSH_ALLOW_SCRIPTS}`);
+    return;
+  }
+
+  let prefix = plan.prefix;
+  let mode = plan.mode;
+  let result = await dshInstall(target, prefix);
+
+  if (result.code !== 0 && mode === 'in-place' && !canWriteDir(path.join(prefix, 'lib', 'node_modules'))) {
+    log(`!! 全局 prefix 写入失败，回退到 ${LOCAL_PREFIX}`);
+    prefix = LOCAL_PREFIX;
+    mode = 'takeover';
+    result = await dshInstall(target, prefix);
+  }
+
+  // 回滚：目标装不上就排除它再选次优版本
+  if (result.code !== 0) {
+    log(`!! dsh ${target} 安装失败(退出码 ${result.code})，尝试回滚到次优版本`);
+    // 回滚必须往低版本走：装 0.3.0-rc.1 失败时不能「回滚」到更新的 0.3.0-rc.2
+    const fallback = pickDshVersion(snapshot, range, latest, target, target);
+    if (fallback && fallback !== target) {
+      log(`==> 回滚候选: dsh ${fallback}`);
+      const retry = await dshInstall(fallback, prefix);
+      if (retry.code === 0) {
+        log(`==> 已回滚到 dsh ${fallback}`);
+        target = fallback;
+        result = retry;
+      } else {
+        log(`!! 回滚到 ${fallback} 也失败(退出码 ${retry.code})`);
+      }
+    } else {
+      log('!! 没有可回滚的候选版本');
+    }
+  }
+
+  if (result.code !== 0) {
+    failures += 1;
+    log('!! dsh 安装失败');
+    return;
+  }
+
+  // npm 偶发丢失 bin 链接
+  if (!which('dsh')) {
+    log('!! dsh 命令在安装后丢失，自动重装一次');
+    const retry = await dshInstall(target, prefix);
+    if (retry.code !== 0 || !which('dsh')) {
+      failures += 1;
+      log('!! dsh 重装失败');
+      return;
+    }
+  }
+
+  if (mode === 'takeover') await takeoverCommand('dsh', plan.existing);
+
+  const after = dshVersion();
+  log(`==> dsh 版本: ${before || '(未安装)'} -> ${after || '(未知)'}（命令 ${which('dsh') || '未找到'}）`);
+  if (after && range && !satisfiesDsh(after, range)) {
+    DSH_RANGE_MISMATCH = true;
+    log(`!! 装上的 dsh ${after} 不在插件要求范围 ${range} 内；后续插件注册会跳过`);
+  } else {
+    DSH_RANGE_MISMATCH = false;
+  }
+}
+
+/** pnpm 10+ 默认不跑依赖的构建脚本，遇到原生模块会以 ERR_PNPM_IGNORED_BUILDS 失败
+ *  （pnpm 11 实测退出码 1）。插件依赖树里目前只有 koffi 需要构建。
+ *  allowBuilds 是 pnpm 认可的写法，写进 pnpm-workspace.yaml（该文件在插件仓库被
+ *  .gitignore 忽略，不污染工作树）。只放行确实需要的包，不用 allow-all。 */
+function ensureRuntimeBuildAllowlist(dir) {
+  const ws = path.join(dir, 'pnpm-workspace.yaml');
+  if (!fs.existsSync(dir)) return;
+  try {
+    if (fs.existsSync(ws)) {
+      const text = fs.readFileSync(ws, 'utf8');
+      if (/allowBuilds/.test(text)) {
+        log('==> pnpm allowBuilds 已配置，跳过');
+        return;
+      }
+      if (opts.dryRun) {
+        log(`[dry-run] 将追加 allowBuilds 到 ${ws}`);
+        return;
+      }
+      fs.appendFileSync(ws, 'allowBuilds:\n  koffi: true\n');
+    } else {
+      if (opts.dryRun) {
+        log(`[dry-run] 将写入 ${ws}（allowBuilds: koffi）`);
+        return;
+      }
+      fs.writeFileSync(ws, 'packages:\n  - "."\nallowBuilds:\n  koffi: true\n');
+    }
+    log('==> 已写入 pnpm allowBuilds（koffi），放行原生模块构建脚本');
+  } catch (err) {
+    log(`!! 无法写 ${ws}，pnpm install 可能因忽略构建脚本而失败: ${err.message}`);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// dsh-multica-runtime：目录解析、按需安装构建、注册与冒烟（需求 6）
+// ---------------------------------------------------------------------------
+
+/** 目录优先级：环境变量 > profile 的 link: 路径 > ~/dsh-multica-runtime */
+function resolveRuntimeDir() {
+  if (process.env.DSH_MULTICA_RUNTIME) {
+    return path.resolve(expandHome(process.env.DSH_MULTICA_RUNTIME));
+  }
+  const pkgFile = path.join(HOME, '.dsh', 'profiles', MULTICA_PROFILE, 'package.json');
+  try {
+    const pkg = JSON.parse(fs.readFileSync(pkgFile, 'utf8'));
+    const dep = pkg && pkg.dependencies && pkg.dependencies['@multica-ai/dsh-runtime'];
+    if (typeof dep === 'string' && dep.startsWith('link:')) {
+      return path.resolve(expandHome(dep.slice('link:'.length)));
+    }
+  } catch {
+    // profile 不存在或 JSON 无效时走缺省
+  }
+  return path.join(HOME, 'dsh-multica-runtime');
+}
+
+function maxMtime(dir, depth = 0) {
+  if (depth > 6) return 0;
+  let entries;
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return 0;
+  }
+  let max = 0;
+  for (const entry of entries) {
+    if (entry.name === 'node_modules' || entry.name === '.git') continue;
+    const full = path.join(dir, entry.name);
+    try {
+      const st = fs.statSync(full);
+      if (st.mtimeMs > max) max = st.mtimeMs;
+      if (entry.isDirectory()) {
+        const sub = maxMtime(full, depth + 1);
+        if (sub > max) max = sub;
+      }
+    } catch {
+      // 跳过读不到的条目
+    }
+  }
+  return max;
+}
+
+/** 需求 6.1 的「是否已经安装」判定：依赖与 build 产物都在才算装好 */
+function runtimeState(dir) {
+  const hasDeps = fs.existsSync(path.join(dir, 'node_modules'));
+  const distDir = path.join(dir, 'dist');
+  const hasDist = dirHasEntries(distDir);
+  let stale = false;
+  if (hasDist) {
+    stale = maxMtime(path.join(dir, 'src')) > maxMtime(distDir);
+  }
+  return { hasDeps, hasDist, stale };
+}
+
+async function ensurePnpm() {
+  if (which('pnpm')) return true;
+  const npm = which('npm');
+  if (!npm) {
+    log('!! 未找到 pnpm 且无 npm，无法安装');
+    return false;
+  }
+  log(`==> 未找到 pnpm，使用 npm 安装到 ${LOCAL_PREFIX}`);
+  const r = await run(
+    npm,
+    ['install', '-g', 'pnpm', `--registry=${NPM_REGISTRY}`, `--prefix=${LOCAL_PREFIX}`],
+    { timeoutMs: 600000 },
+  );
+  if (r.code !== 0 || !which('pnpm')) {
+    log(`!! pnpm 安装失败(退出码 ${r.code})`);
+    return false;
+  }
+  return true;
+}
+
+/** profile 目录（dsh 注册插件时操作的地方） */
+function profileDir() {
+  return path.join(HOME, '.dsh', 'profiles', MULTICA_PROFILE);
+}
+
+function readModulesMeta(file) {
+  try {
+    const text = fs.readFileSync(file, 'utf8');
+    const read = (key) => {
+      const m = text.match(new RegExp(`"${key}"\\s*:\\s*"([^"]*)"`));
+      if (m) return m[1];
+      const yaml = text.match(new RegExp(`^\\s*${key}\\s*:\\s*(.+)$`, 'm'));
+      return yaml ? yaml[1].trim().replace(/^["']|["']$/g, '') : null;
+    };
+    return { storeDir: read('storeDir'), packageManager: read('packageManager') };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * profile 的 node_modules 会绑定创建它时的 pnpm store 大版本。
+ * 系统 pnpm 升级后（如 v10 -> v11）直接 add 插件会报 ERR_PNPM_UNEXPECTED_STORE，
+ * 这里检测到不一致就在 profile 目录重建依赖链接。
+ */
+async function ensureProfileStore() {
+  const dir = profileDir();
+  const pkgFile = path.join(dir, 'package.json');
+  const modulesFile = path.join(dir, 'node_modules', '.modules.yaml');
+  if (!fs.existsSync(pkgFile) || !fs.existsSync(modulesFile)) return;
+
+  const pnpm = which('pnpm');
+  if (!pnpm) return;
+
+  const meta = readModulesMeta(modulesFile);
+  if (!meta || !meta.storeDir) return;
+
+  const current = firstLine(syncRun(pnpm, ['store', 'path'], 20000).stdout);
+  if (!current) return;
+
+  const oldStore = path.resolve(expandHome(meta.storeDir));
+  const newStore = path.resolve(expandHome(current));
+  if (oldStore === newStore) {
+    log(`==> profile pnpm store 一致: ${newStore}`);
+    return;
+  }
+
+  log(`!! profile 的 pnpm store 不一致: 已用=${oldStore}（${meta.packageManager || '未知'}），当前=${newStore}`);
+  log(`==> 重建 profile 依赖链接: cd ${dir} && CI=true pnpm install --no-lockfile`);
+  if (opts.dryRun) {
+    log(`[dry-run] 将执行: cd ${dir} && CI=true pnpm install --no-lockfile`);
+    return;
+  }
+
+  const result = await run('pnpm', ['install', '--no-lockfile'], {
+    cwd: dir,
+    timeoutMs: 600000,
+    env: { ...baseEnv(), CI: 'true' },
+  });
+  if (result.code !== 0) {
+    failures += 1;
+    log('!! profile 依赖重建失败，dsh plugin add 可能失败');
+  } else {
+    log('==> profile 依赖链接已重建');
+  }
+}
+
+async function ensureRuntime() {
+  if (!which('dsh')) {
+    failures += 1;
+    log('!! 未找到 dsh，跳过 dsh-multica-runtime');
+    return;
+  }
+
+  const dir = resolveRuntimeDir();
+  log(`==> dsh-multica-runtime 目录: ${dir}`);
+
+  if (!fs.existsSync(dir)) {
+    if (!which('git')) {
+      failures += 1;
+      log('!! 未找到 git，无法克隆 dsh-multica-runtime');
+      return;
+    }
+    log(`==> 目录不存在，克隆 ${RUNTIME_REPO}`);
+    const clone = await withProxyRetry(
+      (env) => run('git', ['clone', RUNTIME_REPO, dir], { env, timeoutMs: 900000 }),
+      'git clone dsh-multica-runtime',
+    );
+    if (clone.code !== 0) {
+      failures += 1;
+      log('!! 克隆失败，跳过插件安装');
+      return;
+    }
+  }
+
+  const state = runtimeState(dir);
+  log(`    状态: node_modules=${state.hasDeps ? '有' : '无'}，dist=${state.hasDist ? '有' : '无'}` +
+      `${state.stale ? '（src 比 dist 新）' : ''}`);
+  const needInstall = !state.hasDeps || !state.hasDist || state.stale || opts.forceRebuild;
+
+  if (needInstall) {
+    if (!(await ensurePnpm())) {
+      failures += 1;
+      return;
+    }
+    // pnpm 10+ 会拦住依赖的构建脚本，不放行会让 install 直接失败
+    ensureRuntimeBuildAllowlist(dir);
+    log('==> pnpm install --no-lockfile');
+    const install = await run('pnpm', ['install', '--no-lockfile'], {
+      cwd: dir,
+      timeoutMs: 900000,
+      // cron/无 TTY 环境下 pnpm 需要重建 modules 时会交互式确认，CI=true 关闭该确认
+      env: { ...baseEnv(), CI: 'true' },
+    });
+    if (install.code !== 0) {
+      failures += 1;
+      log(`!! pnpm install 失败(退出码 ${install.code})`);
+      return;
+    }
+    log('==> pnpm check（typecheck + test + build）');
+    const check = await run('pnpm', ['check'], { cwd: dir, timeoutMs: 900000 });
+    if (check.code !== 0) {
+      failures += 1;
+      log(`!! pnpm check 失败(退出码 ${check.code})`);
+      return;
+    }
+  } else {
+    log('==> 依赖与 dist 已就绪，跳过 install/check');
+  }
+
+  // 注册前自检：用与 DSH 相同的语义判断「当前 dsh 能否加载这个插件」。
+  // 不一致就别盲目 add —— add 会留下半成品 profile，且 DSH 的报错不如这里直白。
+  const range = pluginDshRange(dir);
+  const cliVer = dshVersion();
+  if (range && cliVer && !satisfiesDsh(cliVer, range)) {
+    failures += 1;
+    log(`!! 全局 dsh ${cliVer} 不在插件要求范围 ${range} 内，跳过注册（避免被拒装）`);
+    log('    处理: 升级 dsh 频道，或改用匹配的插件版本；也可用 DSH_VERSION 钉死 dsh');
+    return;
+  }
+
+  // 插件注册前先确保 profile 的 pnpm store 与当前 pnpm 匹配
+  await ensureProfileStore();
+
+  log(`==> dsh plugin --profile ${MULTICA_PROFILE} add ${dir}`);
+  const add = await run('dsh', ['plugin', '--profile', MULTICA_PROFILE, 'add', dir], {
+    timeoutMs: 300000,
+  });
+  if (add.code !== 0) {
+    failures += 1;
+    log(`!! dsh plugin add 失败(退出码 ${add.code})`);
+    if (/incompatible with dsh/i.test(`${add.stdout}\n${add.stderr}`)) {
+      log(`    拒装原因: dsh ${cliVer || '未知'} 与插件不兼容（见上方 requirements）`);
+      log('    处理: 升级插件或调整 dsh 频道；不建议 allow-version 绕过（可能崩溃或丢数据）');
+    }
+  }
+
+  // 冒烟：--list-models 会走完整 loader，能捕获 --probe 漏掉的加载失败
+  if (opts.dryRun) {
+    log(`==> [dry-run] 将执行 dsh --profile ${MULTICA_PROFILE} --list-models 冒烟`);
+    return;
+  }
+  const smoke = await run('dsh', ['--profile', MULTICA_PROFILE, '--list-models'], {
+    timeoutMs: 120000,
+    capture: true,
+  });
+  if (smoke.code === 0 && !smoke.timedOut) {
+    log(`==> dsh --profile ${MULTICA_PROFILE} --list-models 通过`);
+    return;
+  }
+
+  failures += 1;
+  log(`!! dsh --profile ${MULTICA_PROFILE} --list-models 失败，插件可能未正确加载`);
+  let localAgent = '未安装';
+  try {
+    const pkg = JSON.parse(
+      fs.readFileSync(path.join(dir, 'node_modules', '@deepseek-ai', 'dsh-agent', 'package.json'), 'utf8'),
+    );
+    localAgent = pkg.version || '未知';
+  } catch {
+    // 未安装时保持默认值
+  }
+  const dshBin = which('dsh');
+  const globalVersion = dshBin ? firstLine(syncRun(dshBin, ['--version'], 20000).stdout) : '未找到';
+  log(`   诊断: 全局 dsh=${globalVersion || '未知'} / 本地 dsh-agent=${localAgent}` +
+      `（插件 peer 范围 ${range || '未声明'}；不在同一频道时需调整 dsh 或插件版本）`);
+}
+
+// ---------------------------------------------------------------------------
+// multica：CLI 安装/升级 + self-host 配置 + daemon（需求 7）
+// ---------------------------------------------------------------------------
+
+/**
+ * 官方安装器。up 官方 install.sh 的 detect_os 明确拒绝 MINGW/MSYS/CYGWIN，
+ * 因此 Windows 走 install.ps1（上游给出的替代方案）。
+ */
+async function runMulticaInstaller() {
+  if (IS_WIN) {
+    const ps = which('powershell.exe') || which('powershell') || 'powershell.exe';
+    return withProxyRetry(
+      (env) => run(
+        ps,
+        ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', `irm ${MULTICA_INSTALL_PS1} | iex`],
+        { env, timeoutMs: 900000 },
+      ),
+      'multica install.ps1',
+    );
+  }
+
+  const bash = which('bash') || '/bin/bash';
+  return withProxyRetry(
+    (env) => run(bash, ['-c', `curl -fsSL ${MULTICA_INSTALL_SH} | bash`], {
+      env,
+      timeoutMs: 900000,
+    }),
+    'multica install.sh',
+  );
+}
+
+function daemonRunning(result) {
+  const text = `${result.stdout}\n${result.stderr}`.toLowerCase();
+  if (/not running|stopped|inactive|no daemon|未运行/.test(text)) return false;
+  return result.code === 0;
+}
+
+async function ensureMultica() {
+  const existing = which('multica');
+
+  if (existing) {
+    const before = versionOf('multica');
+    log('==> multica 已安装，运行官方安装器升级 CLI');
+    const upgrade = await runMulticaInstaller();
+    if (upgrade.code !== 0) {
+      failures += 1;
+      log(`!! multica 升级失败(退出码 ${upgrade.code})，继续检查 daemon`);
+    }
+    const after = versionOf('multica');
+    log(`==> multica 版本: ${before || '未知'} -> ${after || '未知'}`);
+
+    const status = await run('multica', ['daemon', 'status'], {
+      env: baseEnv(),
+      timeoutMs: 60000,
+      capture: true,
+    });
+
+    if (before !== after) {
+      log('==> CLI 已升级，重启 daemon 以加载新二进制');
+      const restart = await run('multica', ['daemon', 'restart'], { env: baseEnv(), timeoutMs: 300000 });
+      if (restart.code !== 0) {
+        failures += 1;
+        log(`!! daemon restart 失败(退出码 ${restart.code})`);
+      }
+    } else if (!daemonRunning(status)) {
+      log('==> daemon 未运行，执行 daemon start');
+      const start = await run('multica', ['daemon', 'start'], { env: baseEnv(), timeoutMs: 300000 });
+      if (start.code !== 0) {
+        failures += 1;
+        log(`!! daemon start 失败(退出码 ${start.code})`);
+      }
+    } else {
+      log('==> daemon 正在运行，无需重启');
+    }
+    return;
+  }
+
+  log('==> multica 未安装，运行官方安装器');
+  const install = await runMulticaInstaller();
+  if (install.code !== 0) {
+    failures += 1;
+    log(`!! multica 安装失败(退出码 ${install.code})`);
+    return;
+  }
+  // dry-run 下安装器不会真的执行，跳过「安装后命令仍不存在」的检查
+  if (!opts.dryRun && !which('multica')) {
+    failures += 1;
+    log('!! 安装器执行完成但未找到 multica 命令，请检查 PATH');
+    return;
+  }
+
+  log(`==> multica setup self-host --server-url ${MULTICA_SERVER_URL} --app-url ${MULTICA_SERVER_URL}`);
+  const setup = await run(
+    'multica',
+    ['setup', 'self-host', '--server-url', MULTICA_SERVER_URL, '--app-url', MULTICA_SERVER_URL],
+    { timeoutMs: 600000 },
+  );
+  if (setup.code !== 0) {
+    failures += 1;
+    log(`!! multica setup 失败(退出码 ${setup.code})，请查看上方输出`);
+  }
+
+  const start = await run('multica', ['daemon', 'start'], { env: baseEnv(), timeoutMs: 300000 });
+  if (start.code !== 0) {
+    failures += 1;
+    log(`!! daemon start 失败(退出码 ${start.code})`);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// main
+// ---------------------------------------------------------------------------
+
+async function main() {
+  parseArgs(process.argv.slice(2));
+  if (opts.help) {
+    printHelp();
+    return 0;
+  }
+
+  try {
+    fs.mkdirSync(LOG_DIR, { recursive: true });
+  } catch {
+    // 目录不可写时仍继续，靠 stdout 输出
+  }
+
+  log('========== agent-weekly-update 开始 ==========');
+  log(`==> 参数: ${opts.dryRun ? 'dry-run ' : ''}${opts.forceRebuild ? 'force-rebuild ' : ''}` +
+      `${opts.only ? `only=${[...opts.only].join(',')}` : '全量'}`);
+
+  ensureLocalBinOnPath();
+  await detectProxy();
+  await diagnose();
+
+  for (const tool of NPM_TOOLS) {
+    if (selectedTool(tool.name)) await ensureNpmTool(tool);
+  }
+  // dsh 单独处理：版本必须匹配插件的 engines.dsh，不能装「最新」
+  if (selectedTool('dsh')) await ensureDsh();
+
+  if (selectedStage('runtime')) await ensureRuntime();
+  if (selectedStage('multica')) await ensureMultica();
+
+  try {
+    fs.rmSync(DIST_DIR, { recursive: true, force: true });
+  } catch {
+    // 清理失败不影响结果
+  }
+
+  log(`==> 本轮完成${failures > 0 ? `，有 ${failures} 个步骤失败` : '，全部成功'}`);
+  return failures > 0 ? 1 : 0;
+}
+
+const isDirectRun = process.argv[1] &&
+  path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+
+if (isDirectRun) {
+  main()
+    .then((code) => {
+      process.exitCode = code;
+    })
+    .catch((err) => {
+      log(`!! 未捕获异常: ${err && err.stack ? err.stack : err}`);
+      process.exitCode = 1;
+    });
+}
+
+export {
+  IS_WIN,
+  LOCAL_BIN,
+  LOCAL_PREFIX,
+  LOG_FILE,
+  NPM_TOOLS,
+  NPM_REGISTRY,
+  baseEnv,
+  decideInstallPlan,
+  diagnose,
+  dirHasEntries,
+  ensureDsh,
+  ensureMultica,
+  ensureNpmTool,
+  ensurePnpm,
+  ensureRuntime,
+  ensureRuntimeBuildAllowlist,
+  expandHome,
+  firstLine,
+  isInside,
+  localBinFor,
+  log,
+  main,
+  npmGlobalNodeModules,
+  probePort,
+  proxyEnv,
+  realpathSafe,
+  resolveRuntimeDir,
+  pluginDshRange,
+  run,
+  runtimeState,
+  satisfiesDsh,
+  selectedStage,
+  selectedTool,
+  takeoverCommand,
+  versionOf,
+  which,
+  withProxyRetry,
+};

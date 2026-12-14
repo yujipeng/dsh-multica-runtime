@@ -1,0 +1,830 @@
+#!/usr/bin/env bash
+# agent-weekly-update.sh — 定时升级本地 agent 工具链（macOS / Linux，不兼容 Windows）
+#
+# 覆盖：
+#   reasonix / codex / claude / dsh   npm 全局安装（默认装到 ~/.local，已装则原地）
+#   dsh-multica-runtime               目录解析、按需安装构建、注册、冒烟
+#   multica                           CLI 安装/升级 + self-host 配置 + daemon 状态/启停
+#
+# 约定：
+#   - 日志写 ~/.local/state/weekly-update.log，同时输出到终端
+#   - 单步失败只计数，不中断后续步骤；末尾有失败则 exit 1
+#   - 代理默认不用；网络步骤直连失败且本机代理可达时，带代理重试一次
+#   - daemon 相关命令一律剔除代理变量，避免长驻进程继承（2026-09-23 教训）
+#
+# 调度：
+#   30 2 * * * /usr/bin/env bash /path/to/agent-weekly-update.sh
+#
+# 用法：
+#   bash agent-weekly-update.sh [--dry-run] [--only reasonix,codex,claude,dsh,runtime,multica]
+#                              [--force-rebuild] [--help]
+#
+# 环境变量：
+#   PROXY_HTTP / PROXY_SOCKS   默认 http://127.0.0.1:7890 / socks5://127.0.0.1:7891
+#   DSH_MULTICA_RUNTIME        插件目录，优先级最高
+#   MULTICA_PROFILE            默认 multica
+#
+# 兼容性说明：
+#   - 按 bash 3.2 编写（macOS 自带版本）：不使用关联数组、mapfile、${var,,}
+#   - macOS 无 timeout 命令时自动降级为「后台 + 定时 kill」，超时返回 124
+#   - 超时降级模式下命令输出在结束后统一显示（有 timeout/gtimeout 时实时）
+
+set -u
+
+IS_WIN=0
+HOME_DIR="${HOME:-}"
+LOCAL_PREFIX="$HOME_DIR/.local"
+LOCAL_BIN="$LOCAL_PREFIX/bin"
+LOG_DIR="$LOCAL_PREFIX/state"
+LOG_FILE="$LOG_DIR/weekly-update.log"
+
+NPM_REGISTRY="https://registry.npmmirror.com/"
+PROXY_HTTP="${PROXY_HTTP:-http://127.0.0.1:7890}"
+PROXY_SOCKS="${PROXY_SOCKS:-http://127.0.0.1:7891}"
+MULTICA_PROFILE="${MULTICA_PROFILE:-multica}"
+MULTICA_SERVER_URL="https://mica.os-uat.tcredit.com"
+MULTICA_INSTALL_SH="https://raw.githubusercontent.com/multica-ai/multica/main/scripts/install.sh"
+RUNTIME_REPO="https://github.com/yujipeng/dsh-multica-runtime"
+
+DRY_RUN=0
+FORCE_REBUILD=0
+ONLY=""
+SHOW_HELP=0
+
+failures=0
+proxy_ok=0
+npm_missing_reported=0
+TIMEOUT_BIN=""
+
+# ---------------------------------------------------------------------------
+# 基础工具
+# ---------------------------------------------------------------------------
+
+log() {
+    local line
+    line="[$(date '+%F %T')] $*"
+    printf '%s\n' "$line"
+    printf '%s\n' "$line" >>"$LOG_FILE" 2>/dev/null
+}
+
+usage() {
+    cat <<EOF
+用法: bash agent-weekly-update.sh [选项]
+
+选项:
+  --dry-run          只打印将要执行的命令与目标前缀，不做任何修改
+  --only <阶段>      只执行指定阶段，逗号分隔: reasonix,codex,claude,dsh,npm,runtime,multica
+  --force-rebuild    强制重装 dsh-multica-runtime 依赖并重新 build
+  --help, -h         显示本帮助
+
+阶段顺序: reasonix -> codex -> claude -> dsh -> runtime -> multica
+日志文件: $LOG_FILE
+调度示例: 30 2 * * * /usr/bin/env bash $(cd "$(dirname "$0")" && pwd)/agent-weekly-update.sh
+EOF
+}
+
+parse_args() {
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --dry-run) DRY_RUN=1 ;;
+            --force-rebuild) FORCE_REBUILD=1 ;;
+            --only)
+                shift
+                ONLY="${1:-}"
+                ;;
+            --only=*) ONLY="${1#--only=}" ;;
+            --help|-h) SHOW_HELP=1 ;;
+            *) log "!! 未知参数: $1（使用 --help 查看用法）" ;;
+        esac
+        shift
+    done
+}
+
+stage_selected() {
+    [ -z "$ONLY" ] && return 0
+    case ",$ONLY," in
+        *",$1,"*) return 0 ;;
+    esac
+    return 1
+}
+
+tool_selected() {
+    [ -z "$ONLY" ] && return 0
+    case ",$ONLY," in
+        *",$1,"*) return 0 ;;
+        *",npm,"*) return 0 ;;
+    esac
+    return 1
+}
+
+expand_home() {
+    case "$1" in
+        "~") printf '%s\n' "$HOME_DIR" ;;
+        "~/"*) printf '%s\n' "$HOME_DIR/${1#\~/}" ;;
+        *) printf '%s\n' "$1" ;;
+    esac
+}
+
+# 纯 bash 解析符号链接并规范化路径（macOS 无 GNU realpath）
+resolve_path() {
+    local p="$1" n=0 t dir base
+    while [ -L "$p" ] && [ "$n" -lt 40 ]; do
+        t="$(readlink "$p")"
+        case "$t" in
+            /*) p="$t" ;;
+            *) p="$(dirname "$p")/$t" ;;
+        esac
+        n=$((n + 1))
+    done
+    # 规范化 bin/../lib 这类路径，否则 prefix 前缀匹配会失败
+    dir="$(dirname "$p")"
+    base="$(basename "$p")"
+    if [ -d "$dir" ]; then
+        dir="$(cd "$dir" && pwd -P)"
+    fi
+    printf '%s\n' "$dir/$base"
+}
+
+can_write_dir() {
+    [ -d "$1" ] && [ -w "$1" ]
+}
+
+file_mtime() {
+    stat -f %m "$1" 2>/dev/null || stat -c %Y "$1" 2>/dev/null || echo 0
+}
+
+dir_newest() {
+    local d="$1" newest=0 t f
+    [ -d "$d" ] || { printf '0\n'; return 0; }
+    while IFS= read -r f; do
+        t="$(file_mtime "$f")"
+        if [ "${t:-0}" -gt "$newest" ] 2>/dev/null; then
+            newest="$t"
+        fi
+    done < <(find "$d" -type f -not -path "*/node_modules/*" -not -path "*/.git/*" 2>/dev/null)
+    printf '%s\n' "$newest"
+}
+
+# ---------------------------------------------------------------------------
+# 执行封装：日志 tee、代理 env、超时
+# ---------------------------------------------------------------------------
+
+env_base() {
+    env -u https_proxy -u http_proxy -u all_proxy \
+        -u HTTPS_PROXY -u HTTP_PROXY -u ALL_PROXY \
+        -u no_proxy -u NO_PROXY "$@"
+}
+
+env_proxy() {
+    env https_proxy="$PROXY_HTTP" http_proxy="$PROXY_HTTP" all_proxy="$PROXY_SOCKS" \
+        HTTPS_PROXY="$PROXY_HTTP" HTTP_PROXY="$PROXY_HTTP" ALL_PROXY="$PROXY_SOCKS" "$@"
+}
+
+# run_cmd <秒> [--proxy] <命令...>
+run_cmd() {
+    local secs="$1"; shift
+    local envmode=base
+    if [ "${1:-}" = "--proxy" ]; then
+        envmode=proxy
+        shift
+    fi
+
+    if [ "$DRY_RUN" = 1 ]; then
+        log "[dry-run] timeout ${secs}s: $*"
+        return 0
+    fi
+
+    log "\$ $*"
+
+    local rc=0
+    if [ -n "$TIMEOUT_BIN" ]; then
+        if [ "$envmode" = proxy ]; then
+            "$TIMEOUT_BIN" "$secs" env https_proxy="$PROXY_HTTP" http_proxy="$PROXY_HTTP" \
+                all_proxy="$PROXY_SOCKS" HTTPS_PROXY="$PROXY_HTTP" HTTP_PROXY="$PROXY_HTTP" \
+                ALL_PROXY="$PROXY_SOCKS" "$@" 2>&1 | tee -a "$LOG_FILE"
+        else
+            "$TIMEOUT_BIN" "$secs" env -u https_proxy -u http_proxy -u all_proxy \
+                -u HTTPS_PROXY -u HTTP_PROXY -u ALL_PROXY -u no_proxy -u NO_PROXY \
+                "$@" 2>&1 | tee -a "$LOG_FILE"
+        fi
+        rc=${PIPESTATUS[0]}
+    else
+        # 降级：后台执行 + 定时 kill，超时返回 124
+        local out flag pid wd
+        out="$(mktemp "${TMPDIR:-/tmp}/awu-out.XXXXXX")"
+        flag="$(mktemp "${TMPDIR:-/tmp}/awu-flag.XXXXXX")"
+        rm -f "$flag"
+
+        if [ "$envmode" = proxy ]; then
+            env https_proxy="$PROXY_HTTP" http_proxy="$PROXY_HTTP" all_proxy="$PROXY_SOCKS" \
+                HTTPS_PROXY="$PROXY_HTTP" HTTP_PROXY="$PROXY_HTTP" ALL_PROXY="$PROXY_SOCKS" \
+                "$@" >"$out" 2>&1 &
+        else
+            env -u https_proxy -u http_proxy -u all_proxy \
+                -u HTTPS_PROXY -u HTTP_PROXY -u ALL_PROXY -u no_proxy -u NO_PROXY \
+                "$@" >"$out" 2>&1 &
+        fi
+        pid=$!
+
+        ( sleep "$secs"; : >"$flag"; kill -TERM "$pid" 2>/dev/null; sleep 2; kill -KILL "$pid" 2>/dev/null ) >/dev/null 2>&1 &
+        wd=$!
+
+        wait "$pid"
+        rc=$?
+        kill "$wd" 2>/dev/null
+        wait "$wd" 2>/dev/null
+
+        tee -a "$LOG_FILE" <"$out"
+        rm -f "$out"
+
+        if [ -f "$flag" ]; then
+            rm -f "$flag"
+            log "!! 命令超时(${secs}s): $*"
+            return 124
+        fi
+    fi
+
+    return "$rc"
+}
+
+# 只读捕获：版本、npm prefix、daemon status 等，dry-run 下也执行
+capture_base() {
+    env -u https_proxy -u http_proxy -u all_proxy \
+        -u HTTPS_PROXY -u HTTP_PROXY -u ALL_PROXY \
+        -u no_proxy -u NO_PROXY "$@" 2>&1
+}
+
+# 网络步骤：直连失败且代理可用时带代理重试一次
+retry_net() {
+    local secs="$1" label="$2"; shift 2
+    if run_cmd "$secs" "$@"; then
+        return 0
+    fi
+    if [ "$proxy_ok" != 1 ]; then
+        log "!! $label 直连失败，且无可用代理，跳过重试"
+        return 1
+    fi
+    log "!! $label 直连失败，改用代理 $PROXY_HTTP 重试一次"
+    run_cmd "$secs" --proxy "$@"
+}
+
+# ---------------------------------------------------------------------------
+# 探测与诊断
+# ---------------------------------------------------------------------------
+
+detect_proxy() {
+    local port
+    port="$(printf '%s' "$PROXY_HTTP" | sed -n 's/.*:\([0-9][0-9]*\)$/\1/p')"
+    [ -n "$port" ] || port=7890
+    if (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then
+        proxy_ok=1
+        log "==> 代理可用: $PROXY_HTTP（默认直连，网络步骤失败时才使用）"
+    else
+        proxy_ok=0
+        log "==> 代理不可达: $PROXY_HTTP（全部直连）"
+    fi
+}
+
+tool_version() {
+    local name="$1" bin
+    bin="$(command -v "$name" 2>/dev/null)" || return 0
+    [ -n "$bin" ] || return 0
+    "$bin" --version 2>/dev/null | head -n 1
+}
+
+npm_global_prefix() {
+    local npm
+    npm="$(command -v npm 2>/dev/null)" || return 1
+    [ -n "$npm" ] || return 1
+    "$npm" prefix -g 2>/dev/null | tail -n 1
+}
+
+diagnose() {
+    log "==> 环境诊断"
+    log "    平台: $(uname -s)/$(uname -m) | bash ${BASH_VERSION}"
+    log "    npm: $(command -v npm 2>/dev/null || echo 未找到)"
+    local npm
+    npm="$(command -v npm 2>/dev/null)" || npm=""
+    if [ -n "$npm" ]; then
+        log "    npm 版本: $("$npm" -v 2>/dev/null | head -n 1)"
+    fi
+    log "    npm 全局 prefix: $(npm_global_prefix || echo 未知)"
+    log "    git: $(command -v git 2>/dev/null || echo 未找到)"
+    log "    pnpm: $(command -v pnpm 2>/dev/null || echo 未找到)"
+    log "    安装前缀: $LOCAL_PREFIX"
+
+    local t bin ver
+    for t in reasonix codex claude dsh; do
+        bin="$(command -v "$t" 2>/dev/null)" || bin=""
+        if [ -z "$bin" ]; then
+            log "    $t: 未安装"
+        else
+            ver="$(tool_version "$t")"
+            log "    $t: $(resolve_path "$bin")${ver:+ ($ver)}"
+        fi
+    done
+
+    bin="$(command -v multica 2>/dev/null)" || bin=""
+    if [ -z "$bin" ]; then
+        log "    multica: 未安装"
+    else
+        ver="$(multica_version)"
+        log "    multica: $(resolve_path "$bin")${ver:+ ($ver)}"
+    fi
+
+    command -v npm >/dev/null 2>&1 || \
+        log "!! 未找到 npm：npm 工具、pnpm 与 multica 的安装步骤将无法执行"
+    command -v git >/dev/null 2>&1 || \
+        log "!! 未找到 git：dsh-multica-runtime 不存在时无法 clone"
+}
+
+# ---------------------------------------------------------------------------
+# npm 工具：fresh / in-place / takeover
+# ---------------------------------------------------------------------------
+
+PLAN_MODE=""
+PLAN_PREFIX=""
+PLAN_EXISTING=""
+PLAN_REAL=""
+
+is_npm_managed() {
+    local real="$1" prefix="$2"
+    case "$real" in
+        "$prefix"/lib/node_modules/*) return 0 ;;
+    esac
+    return 1
+}
+
+decide_install_plan() {
+    local name="$1" existing real prefix
+    existing="$(command -v "$name" 2>/dev/null)" || existing=""
+    if [ -z "$existing" ]; then
+        PLAN_MODE=fresh
+        PLAN_PREFIX="$LOCAL_PREFIX"
+        PLAN_EXISTING=""
+        PLAN_REAL=""
+        return 0
+    fi
+
+    real="$(resolve_path "$existing")"
+    prefix="$(npm_global_prefix || true)"
+
+    PLAN_EXISTING="$existing"
+    PLAN_REAL="$real"
+
+    if [ -n "$prefix" ] && is_npm_managed "$real" "$prefix"; then
+        PLAN_MODE=in-place
+        PLAN_PREFIX="$prefix"
+    elif is_npm_managed "$real" "$LOCAL_PREFIX"; then
+        # 已由本脚本装到默认前缀（~/.local 自身也是 npm prefix）
+        PLAN_MODE=in-place
+        PLAN_PREFIX="$LOCAL_PREFIX"
+    else
+        PLAN_MODE=takeover
+        PLAN_PREFIX="$LOCAL_PREFIX"
+    fi
+}
+
+takeover_cmd() {
+    local name="$1" old="$2" new="$LOCAL_BIN/$name"
+    [ -n "$old" ] || return 0
+    [ "$(resolve_path "$old")" = "$(resolve_path "$new")" ] && return 0
+
+    local action="接管 $name: $old -> $new"
+    if [ "$DRY_RUN" = 1 ]; then
+        log "[dry-run] $action"
+        return 0
+    fi
+
+    if ! can_write_dir "$(dirname "$old")"; then
+        log "!! 无法写 $(dirname "$old")，未接管；请确保 $LOCAL_BIN 在 PATH 最前"
+        return 0
+    fi
+
+    if [ -d "$old" ]; then
+        log "!! $old 是目录，跳过接管"
+        return 0
+    fi
+
+    if rm -f "$old" && ln -s "$new" "$old"; then
+        log "==> $action"
+    else
+        log "!! 接管失败 $old"
+    fi
+}
+
+npm_install() {
+    local pkg="$1" prefix="$2" secs="$3"
+    retry_net "$secs" "npm install -g $pkg" \
+        npm install -g "$pkg" --registry="$NPM_REGISTRY" --prefix="$prefix"
+}
+
+ensure_npm_tool() {
+    local name="$1" pkg="$2" secs="$3"
+
+    if ! command -v npm >/dev/null 2>&1; then
+        if [ "$npm_missing_reported" != 1 ]; then
+            npm_missing_reported=1
+            failures=$((failures + 1))
+            log "!! 未找到 npm：跳过所有 npm 工具"
+        fi
+        return 0
+    fi
+
+    decide_install_plan "$name"
+    local mode="$PLAN_MODE" prefix="$PLAN_PREFIX" existing="$PLAN_EXISTING" real="$PLAN_REAL"
+    local before=""
+    [ -n "$existing" ] && before="$(tool_version "$name")"
+
+    log "==> $name 安装方式=$mode，prefix=$prefix"
+    [ -n "$existing" ] && log "    现有命令: $existing -> $real"
+
+    if ! npm_install "$pkg" "$prefix" "$secs"; then
+        if [ "$mode" = in-place ] && ! can_write_dir "$prefix/lib/node_modules"; then
+            log "!! 全局 prefix 写入失败，回退到 $LOCAL_PREFIX"
+            prefix="$LOCAL_PREFIX"
+            mode="takeover"
+            if ! npm_install "$pkg" "$prefix" "$secs"; then
+                failures=$((failures + 1))
+                log "!! $name 安装失败"
+                return 0
+            fi
+        else
+            failures=$((failures + 1))
+            log "!! $name 安装失败"
+            return 0
+        fi
+    fi
+
+    # npm 偶发丢失 bin 链接：命令不在 PATH 就重装一次
+    if [ "$DRY_RUN" != 1 ] && ! command -v "$name" >/dev/null 2>&1; then
+        log "!! $name 命令在安装后丢失，自动重装一次"
+        if ! npm_install "$pkg" "$prefix" "$secs" || ! command -v "$name" >/dev/null 2>&1; then
+            failures=$((failures + 1))
+            log "!! $name 重装失败"
+            return 0
+        fi
+    fi
+
+    if [ "$mode" = takeover ]; then
+        takeover_cmd "$name" "$existing"
+    fi
+
+    local after
+    after="$(tool_version "$name")"
+    log "==> $name 版本: ${before:-(未安装)} -> ${after:-(未知)}（命令 $(command -v "$name" 2>/dev/null || echo 未找到)）"
+}
+
+# ---------------------------------------------------------------------------
+# dsh-multica-runtime
+# ---------------------------------------------------------------------------
+
+runtime_dir() {
+    if [ -n "${DSH_MULTICA_RUNTIME:-}" ]; then
+        expand_home "$DSH_MULTICA_RUNTIME"
+        return 0
+    fi
+
+    local pkg="$HOME_DIR/.dsh/profiles/$MULTICA_PROFILE/package.json" dep=""
+    if [ -f "$pkg" ]; then
+        if command -v node >/dev/null 2>&1; then
+            dep="$(node -p "const p=require('$pkg'); const d=p.dependencies&&p.dependencies['@multica-ai/dsh-runtime']; (typeof d==='string'&&d.startsWith('link:'))?d.slice(5):''" 2>/dev/null)" || dep=""
+        fi
+        if [ -z "$dep" ]; then
+            dep="$(sed -n 's/.*"@multica-ai\/dsh-runtime"[[:space:]]*:[[:space:]]*"link:\([^"]*\)".*/\1/p' "$pkg" | head -n 1)"
+        fi
+        if [ -n "$dep" ]; then
+            expand_home "$dep"
+            return 0
+        fi
+    fi
+
+    printf '%s\n' "$HOME_DIR/dsh-multica-runtime"
+}
+
+ensure_pnpm() {
+    command -v pnpm >/dev/null 2>&1 && return 0
+    command -v npm >/dev/null 2>&1 || {
+        log "!! 未找到 pnpm 且无 npm，无法安装"
+        return 1
+    }
+    log "==> 未找到 pnpm，使用 npm 安装到 $LOCAL_PREFIX"
+    npm_install pnpm "$LOCAL_PREFIX" 600 && command -v pnpm >/dev/null 2>&1
+}
+
+# profile 的 node_modules 绑定创建它时的 pnpm store 大版本；
+# 系统 pnpm 升级后直接 add 插件会报 ERR_PNPM_UNEXPECTED_STORE，这里检测并重建。
+yaml_value() {
+    local file="$1" key="$2" v=""
+    v="$(sed -n "s/.*\"$key\"[[:space:]]*:[[:space:]]*\"\\([^\"]*\\)\".*/\\1/p" "$file" | head -n 1)"
+    if [ -z "$v" ]; then
+        v="$(sed -n "s/^[[:space:]]*$key:[[:space:]]*//p" "$file" | head -n 1 | tr -d '"' | tr -d "'")"
+    fi
+    printf '%s\n' "$v"
+}
+
+normalize_dir() {
+    if [ -d "$1" ]; then
+        ( cd "$1" && pwd -P )
+    else
+        printf '%s\n' "$1"
+    fi
+}
+
+ensure_profile_store() {
+    local dir pkg modules old_store cur_store old_pm
+    dir="$HOME_DIR/.dsh/profiles/$MULTICA_PROFILE"
+    pkg="$dir/package.json"
+    modules="$dir/node_modules/.modules.yaml"
+    [ -f "$pkg" ] || return 0
+    [ -f "$modules" ] || return 0
+    command -v pnpm >/dev/null 2>&1 || return 0
+
+    old_store="$(expand_home "$(yaml_value "$modules" storeDir)")"
+    old_pm="$(yaml_value "$modules" packageManager)"
+    cur_store="$(expand_home "$(pnpm store path 2>/dev/null | tail -n 1)")"
+
+    if [ -z "$old_store" ] || [ -z "$cur_store" ]; then
+        log "==> 无法判定 profile 的 pnpm store（已用=${old_store:-未知}，当前=${cur_store:-未知}），跳过检测"
+        return 0
+    fi
+
+    old_store="$(normalize_dir "$old_store")"
+    cur_store="$(normalize_dir "$cur_store")"
+
+    if [ "$old_store" = "$cur_store" ]; then
+        log "==> profile pnpm store 一致: $cur_store"
+        return 0
+    fi
+
+    log "!! profile 的 pnpm store 不一致: 已用=$old_store（${old_pm:-未知}），当前=$cur_store"
+    log "==> 重建 profile 依赖链接: cd $dir && CI=true pnpm install --no-lockfile"
+    if [ "$DRY_RUN" = 1 ]; then
+        log "[dry-run] 将执行: cd $dir && CI=true pnpm install --no-lockfile"
+        return 0
+    fi
+
+    if ( cd "$dir" && run_cmd 600 env CI=true pnpm install --no-lockfile ); then
+        log "==> profile 依赖链接已重建"
+    else
+        failures=$((failures + 1))
+        log "!! profile 依赖重建失败，dsh plugin add 可能失败"
+    fi
+}
+
+ensure_runtime() {
+    if ! command -v dsh >/dev/null 2>&1; then
+        failures=$((failures + 1))
+        log "!! 未找到 dsh，跳过 dsh-multica-runtime"
+        return 0
+    fi
+
+    local dir
+    dir="$(runtime_dir)"
+    log "==> dsh-multica-runtime 目录: $dir"
+
+    if [ ! -d "$dir" ]; then
+        if ! command -v git >/dev/null 2>&1; then
+            failures=$((failures + 1))
+            log "!! 未找到 git，无法克隆 dsh-multica-runtime"
+            return 0
+        fi
+        log "==> 目录不存在，克隆 $RUNTIME_REPO"
+        if ! retry_net 900 "git clone dsh-multica-runtime" git clone "$RUNTIME_REPO" "$dir"; then
+            failures=$((failures + 1))
+            log "!! 克隆失败，跳过插件安装"
+            return 0
+        fi
+    fi
+
+    local has_deps=0 has_dist=0 stale=0
+    [ -d "$dir/node_modules" ] && has_deps=1
+    if [ -d "$dir/dist" ] && [ -n "$(ls -A "$dir/dist" 2>/dev/null)" ]; then
+        has_dist=1
+    fi
+    if [ "$has_dist" = 1 ]; then
+        local src_t dist_t
+        src_t="$(dir_newest "$dir/src")"
+        dist_t="$(dir_newest "$dir/dist")"
+        if [ "${src_t:-0}" -gt "${dist_t:-0}" ] 2>/dev/null; then
+            stale=1
+        fi
+    fi
+
+    local deps_txt="无" dist_txt="无" stale_txt=""
+    [ "$has_deps" = 1 ] && deps_txt="有"
+    [ "$has_dist" = 1 ] && dist_txt="有"
+    [ "$stale" = 1 ] && stale_txt="（src 比 dist 新）"
+    log "    状态: node_modules=$deps_txt，dist=$dist_txt$stale_txt"
+
+    local need=0
+    if [ "$has_deps" = 0 ] || [ "$has_dist" = 0 ] || [ "$stale" = 1 ] || [ "$FORCE_REBUILD" = 1 ]; then
+        need=1
+    fi
+
+    if [ "$need" = 1 ]; then
+        if ! ensure_pnpm; then
+            failures=$((failures + 1))
+            return 0
+        fi
+        log "==> pnpm install --no-lockfile"
+        if [ "$DRY_RUN" = 1 ]; then
+            # dry-run 下目录可能尚未真实 clone，不能 cd
+            run_cmd 900 env CI=true pnpm install --no-lockfile
+        elif ! ( cd "$dir" && run_cmd 900 env CI=true pnpm install --no-lockfile ); then
+            failures=$((failures + 1))
+            log "!! pnpm install 失败"
+            return 0
+        fi
+        log "==> pnpm check（typecheck + test + build）"
+        if [ "$DRY_RUN" = 1 ]; then
+            run_cmd 900 pnpm check
+        elif ! ( cd "$dir" && run_cmd 900 pnpm check ); then
+            failures=$((failures + 1))
+            log "!! pnpm check 失败"
+            return 0
+        fi
+    else
+        log "==> 依赖与 dist 已就绪，跳过 install/check"
+    fi
+
+    # 插件注册前先确保 profile 的 pnpm store 与当前 pnpm 匹配
+    ensure_profile_store
+
+    log "==> dsh plugin --profile $MULTICA_PROFILE add $dir"
+    if ! run_cmd 300 dsh plugin --profile "$MULTICA_PROFILE" add "$dir"; then
+        failures=$((failures + 1))
+        log "!! dsh plugin add 失败"
+    fi
+
+    # 冒烟：--list-models 走完整 loader，能捕获 --probe 漏掉的加载失败
+    if [ "$DRY_RUN" = 1 ]; then
+        log "==> [dry-run] 将执行 dsh --profile $MULTICA_PROFILE --list-models 冒烟"
+        return 0
+    fi
+    if run_cmd 120 dsh --profile "$MULTICA_PROFILE" --list-models >/dev/null 2>&1; then
+        log "==> dsh --profile $MULTICA_PROFILE --list-models 通过"
+        return 0
+    fi
+
+    failures=$((failures + 1))
+    log "!! dsh --profile $MULTICA_PROFILE --list-models 失败，插件可能未正确加载"
+    local local_agent="未安装"
+    local agent_pkg="$dir/node_modules/@deepseek-ai/dsh-agent/package.json"
+    if [ -f "$agent_pkg" ]; then
+        local_agent="$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$agent_pkg" | head -n 1)"
+        [ -n "$local_agent" ] || local_agent="未知"
+    fi
+    log "   诊断: 全局 dsh=$(dsh --version 2>/dev/null | head -n 1) / 本地 dsh-agent=$local_agent" \
+        "（两者不在同一 0.1.5.* 频道时，需上游放宽 package.json 的 caret 范围）"
+}
+
+# ---------------------------------------------------------------------------
+# multica
+# ---------------------------------------------------------------------------
+
+multica_version() {
+    command -v multica >/dev/null 2>&1 || return 0
+    multica version 2>/dev/null | head -n 1
+}
+
+run_multica_installer() {
+    retry_net 900 "multica install.sh" \
+        bash -c "curl -fsSL $MULTICA_INSTALL_SH | bash"
+}
+
+daemon_running() {
+    local out="$1" rc="$2"
+    if printf '%s' "$out" | grep -qiE 'not running|stopped|inactive|no daemon|未运行'; then
+        return 1
+    fi
+    [ "$rc" -eq 0 ]
+}
+
+ensure_multica() {
+    if command -v multica >/dev/null 2>&1; then
+        local before after status_out status_rc
+        before="$(multica_version)"
+        log "==> multica 已安装，运行官方安装器升级 CLI"
+        if ! run_multica_installer; then
+            failures=$((failures + 1))
+            log "!! multica 升级失败，继续检查 daemon"
+        fi
+        after="$(multica_version)"
+        log "==> multica 版本: ${before:-未知} -> ${after:-未知}"
+
+        status_out="$(capture_base multica daemon status)"
+        status_rc=$?
+
+        if [ "$before" != "$after" ]; then
+            log "==> CLI 已升级，重启 daemon 以加载新二进制"
+            if ! run_cmd 300 multica daemon restart; then
+                failures=$((failures + 1))
+                log "!! daemon restart 失败"
+            fi
+        elif ! daemon_running "$status_out" "$status_rc"; then
+            log "==> daemon 未运行，执行 daemon start"
+            if ! run_cmd 300 multica daemon start; then
+                failures=$((failures + 1))
+                log "!! daemon start 失败"
+            fi
+        else
+            log "==> daemon 正在运行，无需重启"
+        fi
+        return 0
+    fi
+
+    log "==> multica 未安装，运行官方安装器"
+    if ! run_multica_installer; then
+        failures=$((failures + 1))
+        log "!! multica 安装失败"
+        return 0
+    fi
+    if [ "$DRY_RUN" != 1 ] && ! command -v multica >/dev/null 2>&1; then
+        failures=$((failures + 1))
+        log "!! 安装器执行完成但未找到 multica 命令，请检查 PATH"
+        return 0
+    fi
+
+    log "==> multica setup self-host --server-url $MULTICA_SERVER_URL --app-url $MULTICA_SERVER_URL"
+    if ! run_cmd 600 multica setup self-host \
+        --server-url "$MULTICA_SERVER_URL" --app-url "$MULTICA_SERVER_URL"; then
+        failures=$((failures + 1))
+        log "!! multica setup 失败，请查看上方输出"
+    fi
+
+    if ! run_cmd 300 multica daemon start; then
+        failures=$((failures + 1))
+        log "!! daemon start 失败"
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# main
+# ---------------------------------------------------------------------------
+
+main() {
+    parse_args "$@"
+    if [ "$SHOW_HELP" = 1 ]; then
+        usage
+        return 0
+    fi
+
+    mkdir -p "$LOG_DIR" 2>/dev/null || true
+    : >>"$LOG_FILE" 2>/dev/null || true
+
+    log "========== agent-weekly-update (bash) 开始 =========="
+    local argdesc=""
+    [ "$DRY_RUN" = 1 ] && argdesc="dry-run "
+    [ "$FORCE_REBUILD" = 1 ] && argdesc="${argdesc}force-rebuild "
+    if [ -n "$ONLY" ]; then
+        argdesc="${argdesc}only=$ONLY"
+    else
+        argdesc="${argdesc}全量"
+    fi
+    log "==> 参数: $argdesc"
+
+    case ":$PATH:" in
+        *":$LOCAL_BIN:"*) ;;
+        *) PATH="$LOCAL_BIN:$PATH" ;;
+    esac
+    export PATH
+
+    if command -v timeout >/dev/null 2>&1; then
+        TIMEOUT_BIN=timeout
+    elif command -v gtimeout >/dev/null 2>&1; then
+        TIMEOUT_BIN=gtimeout
+    else
+        TIMEOUT_BIN=""
+        log "==> 未找到 timeout/gtimeout，超时降级为后台定时 kill"
+    fi
+
+    detect_proxy
+    diagnose
+
+    local t
+    for t in reasonix codex claude dsh; do
+        case "$t" in
+            reasonix) tool_selected reasonix && ensure_npm_tool reasonix reasonix 600 ;;
+            codex) tool_selected codex && ensure_npm_tool codex @openai/codex 600 ;;
+            claude) tool_selected claude && ensure_npm_tool claude @anthropic-ai/claude-code 600 ;;
+            dsh) tool_selected dsh && ensure_npm_tool dsh @deepseek-ai/dsh 600 ;;
+        esac
+    done
+
+    stage_selected runtime && ensure_runtime
+    stage_selected multica && ensure_multica
+
+    if [ "$failures" -gt 0 ]; then
+        log "==> 本轮完成，有 $failures 个步骤失败"
+        return 1
+    fi
+    log "==> 本轮完成，全部成功"
+    return 0
+}
+
+# 直接执行时运行 main；被 source 时只暴露函数（便于测试与复用）
+if [ "${BASH_SOURCE[0]:-$0}" = "$0" ]; then
+    main "$@"
+    exit $?
+fi

@@ -1,0 +1,178 @@
+#!/usr/bin/env bash
+# 定时自动升级本地开发工具（reasonix / codex / claude / dsh / multica）
+# 参照手动升级记录：先启用 clash 代理，再逐个 update，最后重启 multica daemon
+# dsh 更新后额外重建并重新注册本地插件 @multica-ai/dsh-runtime
+# 由 crontab 每天 02:30 触发，输出同时写入 ~/.local/state/weekly-update.log
+#
+# 2026-09 环境检验结论（本机实测）：
+#   - reasonix/codex/claude/dsh 均在 ~/.nvm/versions/node/v24.*/bin 下 ✓
+#     （pnpm 同目录，已随 nvm bin 前置到 PATH，供 5b 段重建插件使用）
+#   - multica profile 位于 ~/.dsh/profiles/multica，以
+#     "dependencies": {"@multica-ai/dsh-runtime": "link:/home/tcxy/dsh-multica-runtime"} 引入本地插件 ✓
+#   - multica 在 /usr/local/bin（root 所有，普通用户不可写，sudo 免密不可用），
+#     但 multica update 按 os.Executable 替换"自身所在路径"：部署用户目录版
+#     ~/.local/bin/multica 后，免 root 即可自动更新（另一台机器实测 0.4.35 -> 0.4.37 成功），
+#     /usr/local/bin 下的旧版不受影响，无需 sudo / NOPASSWD sudoers ✓
+#   - clash 127.0.0.1:7890/7891 可达时启用代理 ✓
+#   - 触发方式（实测）：crontab 每天 02:30 拉起本脚本，即
+#     /home/tcxy/.local/bin/agent-weekly-update.sh —— 依据 ~/.local/state/weekly-update.log
+#     自 2026-09-03 起每天一轮、均于 02:30 开始（含周末）。注意 ~/.local/bin 下
+#     并无 weekly-update.sh，旧注释里的 "0 2 * * 0 .../weekly-update.sh" 已作废；
+#     crontab 本身带 setuid，普通用户/受限环境读不到，故以日志实测为准
+
+set -u
+
+LOG_DIR="$HOME/.local/state"
+LOG_FILE="$LOG_DIR/weekly-update.log"
+mkdir -p "$LOG_DIR"
+touch "$LOG_FILE"
+
+# crontab 环境 PATH 精简：nvm 的 bin 必须在最前（保证 codex/claude update
+# 内部调用的 npm 是 nvm 的，prefix 指向用户可写目录），系统目录兜底放最后
+NVM_BIN="$(ls -d "$HOME"/.nvm/versions/node/*/bin 2>/dev/null | sort -V | tail -1)"
+[ -n "$NVM_BIN" ] && export PATH="$NVM_BIN:$PATH"
+# 用户本地工具目录前置（multica 用户版等），保证 command -v 命中用户可写副本
+export PATH="$HOME/.local/bin:$PATH:/usr/local/bin:/usr/bin:/bin"
+
+PROXY_HTTP="http://127.0.0.1:7890"
+PROXY_SOCKS="socks5://127.0.0.1:7891"
+
+# 所有输出同时进终端和日志
+exec > >(tee -a "$LOG_FILE") 2>&1
+
+log() { echo "[$(date '+%F %T')] $*"; }
+
+failures=0
+
+# ---------- 1. 代理：clash 端口可达才启用 ----------
+if (exec 3<>/dev/tcp/127.0.0.1/7890) 2>/dev/null; then
+    export https_proxy="$PROXY_HTTP" http_proxy="$PROXY_HTTP" all_proxy="$PROXY_SOCKS"
+    log "==> 代理已启用: $PROXY_HTTP"
+else
+    log "!! 警告: clash 代理不可达(127.0.0.1:7890)，将直连更新，可能超时失败"
+fi
+
+# ---------- 2. reasonix ----------
+if command -v reasonix >/dev/null 2>&1; then
+    log "==> reasonix update"
+    timeout 600 reasonix update || { rc=$?; log "!! reasonix update 失败(退出码 $rc)"; failures=$((failures + 1)); }
+else
+    log "!! 未找到 reasonix，跳过"
+fi
+
+# ---------- 3. codex (npm 全局包) ----------
+if command -v codex >/dev/null 2>&1; then
+    log "==> codex update"
+    timeout 600 codex update || { rc=$?; log "!! codex update 失败(退出码 $rc)"; failures=$((failures + 1)); }
+else
+    log "!! 未找到 codex，跳过"
+fi
+
+# ---------- 4. claude ----------
+if command -v claude >/dev/null 2>&1; then
+    log "==> claude update"
+    timeout 600 claude update || { rc=$?; log "!! claude update 失败(退出码 $rc)"; failures=$((failures + 1)); }
+else
+    log "!! 未找到 claude，跳过"
+fi
+
+# ---------- 5. dsh (npm 全局包，无自带 update 子命令) ----------
+if command -v dsh >/dev/null 2>&1; then
+    log "==> dsh update (npm install -g @deepseek-ai/dsh@latest)"
+    timeout 600 npm install -g "@deepseek-ai/dsh@latest" || { rc=$?; log "!! dsh update 失败(退出码 $rc)"; failures=$((failures + 1)); }
+    # npm 更新偶发丢失 bin 链接（曾出现只留 .dsh-* 临时链接），自愈：丢失则重装一次
+    if ! command -v dsh >/dev/null 2>&1; then
+        log "!! dsh 命令在更新后丢失，自动重装..."
+        timeout 600 npm install -g "@deepseek-ai/dsh@latest" && log "!! dsh 重装成功" || { rc=$?; log "!! dsh 重装失败(退出码 $rc)"; failures=$((failures + 1)); }
+    fi
+else
+    log "!! 未找到 dsh，跳过"
+fi
+
+# ---------- 5b. dsh multica runtime 插件：随 dsh 一起重建并重新注册 ----------
+# dsh 升级后，multica profile 依赖的本地插件 @multica-ai/dsh-runtime
+# (~/dsh-multica-runtime，以 link: 方式引入) 需重新 install/check/build，
+# 并重新 link 进 profile，否则新 dsh 可能加载不了旧 dist。
+# 依赖版本策略（2026-09-19 随上游仓库更新后重核，旧结论已作废）：
+#   上游改为"不锁依赖"，与 5b 段相关的三条事实：
+#     - package.json 里 peer/dev 的 @deepseek-ai/dsh-* 同为一条 caret 范围
+#       ^0.1.5-rc.2（不再是 ^0.1.5-alpha.2），cordis 两个包为 ^4.0.2 / ^1.0.3；
+#     - pnpm-lock.yaml 已从版本控制移除并写入 .gitignore，README 明确
+#       "a fresh install resolves the newest release on the channel"；
+#     - tests/compatibility.test.ts 的契约已改为版本无关的不变量：dsh-* 的
+#       peer/dev 必须同为同一条 caret 范围、cordis 包必须 caret、lockfile 必须
+#       在 .gitignore 中（不再硬断言某个字面版本）。
+#   因此这里用 `pnpm install --no-lockfile`：不读也不写工作树里遗留的
+#   pnpm-lock.yaml，每次按 caret 范围解析当前频道最新版本，与"fresh install"
+#   的仓库意图一致（本机实测：rc=0，且不改写工作树 lockfile）。
+#   **不能**跑 `pnpm up @deepseek-ai/*`：pnpm 升级 prerelease 依赖时会把
+#   package.json 的 caret 改写成精确版本（如 0.1.5-rc.2 这种没有 ^ 的写法），
+#   契约测试随即失败、check 非 0，插件不会被重新注册
+#   （--lockfile-only 同样会改写 package.json）。
+# typescript / vitest / @types/node 等 dev 工具链同样不动。
+# 已知边界：caret ^0.1.5-rc.2 只在 0.1.5.* 内浮动；若 dsh 的 latest 通道跳到
+# 0.1.6.x，本地依赖不会自动跟上（需上游放宽 package.json 范围），此时下面的
+# probe 会失败并打印全局 dsh 与本地 dsh-agent 的版本诊断。
+# 手动流程参照：pnpm install --no-lockfile && pnpm check（check 已含 build）
+#   -> dsh plugin --profile multica add /home/tcxy/dsh-multica-runtime
+#   -> dsh --profile multica --list-models / --probe 验证
+DSH_MULTICA_RUNTIME="$HOME/dsh-multica-runtime"
+if [ -d "$DSH_MULTICA_RUNTIME" ] && command -v dsh >/dev/null 2>&1 && command -v pnpm >/dev/null 2>&1; then
+    log "==> dsh-multica-runtime 重建 (pnpm install --no-lockfile && pnpm check = typecheck+test+build)"
+    rc=0
+    (cd "$DSH_MULTICA_RUNTIME" && timeout 900 pnpm install --no-lockfile && timeout 900 pnpm check) || rc=$?
+    if [ "$rc" -eq 0 ]; then
+        log "==> dsh plugin --profile multica add $DSH_MULTICA_RUNTIME"
+        timeout 300 dsh plugin --profile multica add "$DSH_MULTICA_RUNTIME" \
+            || { rc=$?; log "!! dsh plugin add 失败(退出码 $rc)"; failures=$((failures + 1)); }
+        # 冒烟验证：probe 返回 JSON 即说明插件在新 dsh 上正常加载
+        if timeout 120 dsh --profile multica --probe >/dev/null 2>&1; then
+            log "==> dsh --profile multica --probe 通过"
+        else
+            log "!! dsh --profile multica --probe 失败，插件可能未正确加载"
+            LOCAL_DSH_AGENT="$(node -p "require('$DSH_MULTICA_RUNTIME/node_modules/@deepseek-ai/dsh-agent/package.json').version" 2>/dev/null || echo 未安装)"
+            log "   诊断: 全局 dsh=$(dsh --version 2>&1 | head -1) / 本地 dsh-agent=$LOCAL_DSH_AGENT（两者不在同一 0.1.5.* 频道时，需上游放宽 package.json 的 caret 范围）"
+            failures=$((failures + 1))
+        fi
+    else
+        log "!! dsh-multica-runtime 重建失败(退出码 $rc)"
+        failures=$((failures + 1))
+    fi
+else
+    log "!! 未找到 dsh-multica-runtime / dsh / pnpm，跳过插件重建"
+fi
+
+# ---------- 6. multica ----------
+# multica update 会替换"被调用二进制所在路径"(os.Executable)。
+# 实测(2026-09)：将 multica 装在用户可写的 ~/.local/bin 后，
+# `~/.local/bin/multica update` 免 root 即可更新（0.4.35 -> 0.4.37 成功），
+# /usr/local/bin 下的旧版不受影响，因此无需 sudo / NOPASSWD sudoers。
+MULTICA_USER_BIN="$HOME/.local/bin/multica"
+if [ -x "$MULTICA_USER_BIN" ]; then
+    log "==> multica update (用户目录版 $MULTICA_USER_BIN，免 root)"
+    timeout 600 "$MULTICA_USER_BIN" update || { rc=$?; log "!! multica update 失败(退出码 $rc)"; failures=$((failures + 1)); }
+elif [ -x /usr/local/bin/multica ]; then
+    log "==> 首次部署 multica 用户版 (cp /usr/local/bin/multica -> $MULTICA_USER_BIN)"
+    if cp /usr/local/bin/multica "$MULTICA_USER_BIN" && chmod +x "$MULTICA_USER_BIN"; then
+        timeout 600 "$MULTICA_USER_BIN" update || { rc=$?; log "!! multica update 失败(退出码 $rc)"; failures=$((failures + 1)); }
+    else
+        log "!! 复制 multica 到用户目录失败，无法自动更新；请手动执行: sudo multica update"
+        failures=$((failures + 1))
+    fi
+else
+    log "!! 未找到 multica，跳过"
+fi
+if [ -x "$MULTICA_USER_BIN" ]; then
+    # daemon 由 PATH 中的 multica 拉起新二进制，普通用户即可重启
+    log "==> multica daemon restart"
+    timeout 300 "$MULTICA_USER_BIN" daemon restart || { rc=$?; log "!! multica daemon restart 失败(退出码 $rc)"; failures=$((failures + 1)); }
+fi
+
+# ---------- 汇总 ----------
+if [ "$failures" -gt 0 ]; then
+    log "==> 本轮更新完成，但有 $failures 个步骤失败（详见上方日志）"
+    exit 1
+else
+    log "==> 本轮更新全部完成"
+    exit 0
+fi
