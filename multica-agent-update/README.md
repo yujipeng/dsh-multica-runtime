@@ -29,9 +29,10 @@
   `claude native binary not installed`（占位文件只有 1KB）。所以 claude 的安装
   建议显式带 `--allow-scripts=@anthropic-ai/claude-code`，把"放行"写清楚
   （实测装完 `claude --version` 输出 2.1.346）。
-- **PATH 顺序**：codex/claude 原来是独立安装（`~/.local/bin` 下的软链）。改为
-  npm install -g 后要把 npm 全局 `bin` 目录排在 `~/.local/bin` **之前**，
-  否则 `command -v` 仍解析到旧版，新装的永远不生效。
+- **安装位置一律 ~/.local**（2026-12-15 变更，见下节）：不再迁就「原 npm 全局
+  prefix 在哪就装哪」。多份并存时「谁在跑」由 PATH 顺序决定，而实测机器上
+  `/opt/homebrew/bin` 排在 `~/.local/bin` 之前——装进 `~/.local` 的新版根本不会被
+  命中，日志显示升级成功、用户跑的还是旧二进制。
 - **旧独立安装的 releases 清理**：只在 npm 安装**成功**后才清理
   `~/.codex/packages/standalone/releases`、`~/.local/share/claude/versions`
   （保留当前版本 + 上一版）；安装失败时不动旧目录，保留旧命令兜底。目录不存在
@@ -39,8 +40,88 @@
 - **multica 是 Go 二进制，没有官方 npm 包**：npm 上的 `multica` 包已于
   2026-06-09 撤销发布，其余 `@multica-ai/*` 也都不存在。官方渠道是
   `scripts/install.sh`（下载 GitHub Releases 的 `multica-cli-*` 包）或 brew。
-  multica 改用官方 install.sh 升级，`MULTICA_BIN_DIR=$HOME/.local/bin`
-  （免 root、用户可写），不再调用 `multica update` 子命令。
+  multica 的升级顺序是**先用它自带的 `multica update` 原地升级**，不可用或失败
+  时再回退官方 `install.sh`（此时传 `MULTICA_BIN_DIR=$HOME/.local/bin`，
+  免 root、用户可写）。详见下节。
+
+### agent 一律装到 ~/.local（2026-12-15 变更）
+
+**要求**：`reasonix` / `codex` / `claude` / `dsh` 必须全部安装在当前用户目录下的
+`~/.local`。原来装在别处的，**先卸载再重装**，不留两份。
+
+**为什么改**：多份安装并存时，「哪份真的在跑」由 PATH 顺序决定。实测机器上
+`/opt/homebrew/bin` 排在 `~/.local/bin` 之前，于是 npm 把新版装进 `~/.local` 后
+`command -v` 仍命中 `/opt/homebrew` 里的旧版——脚本日志写「升级成功」，用户跑的
+却是旧二进制。所以「装到哪」必须唯一，旧位置必须真的清掉。
+
+**三种情形**（`decide_install_plan`）：
+
+| 情形 | 判定 | 动作 |
+|---|---|---|
+| `fresh` | 没装过 | 直接装到 `~/.local` |
+| `local` | 已在 `~/.local` 内 | 原地升级（唯一允许 in-place 的情形） |
+| `migrate` | 装在别的 npm prefix | 先 `npm uninstall -g --prefix=<旧>`，再装到 `~/.local` |
+
+几个实现要点：
+
+- **旧前缀的识别不看 `npm prefix -g`**：它只报告「当前」全局前缀，而包可能是用
+  `--prefix` 装进另一个前缀的（比如 Homebrew 的 `/opt/homebrew`）。改为从真实
+  路径里切出 `.../lib/node_modules/...` 之前的部分。
+- **旧前缀多半写不了**：`/opt/homebrew` 由 Homebrew 拥有，普通用户无权限。这时
+  不硬来、也绝不自动提权，只提示手工执行
+  `sudo npm uninstall -g <pkg> --prefix=<旧>`，安装继续进行。
+- **路径比较必须两侧规范化**：`resolve_path` 用 `pwd -P` 解析过实路径
+  （macOS 上 `/tmp` → `/private/tmp`），而 `LOCAL_PREFIX` 来自 `$HOME` 未经解析。
+  只做字符串前缀匹配时两侧形式不同会误判——实测把「已装在 `~/.local`」误判成
+  `migrate`，进而**去卸载自己**。
+- **装完校验落点**：确认 PATH 命中的确实是 `~/.local/bin/<name>`。不成立就计入
+  failures，而不是只打一行日志——否则「装在 A、跑的是 B」会被静默忽略。
+
+### multica 升级：优先 `multica update`，install.sh 仅作回退（2026-12-15）
+
+`multica update` 比官方 install.sh 更适合无人值守升级，因为它就地替换：
+
+- 用 `selfexec.Resolve` + `EvalSymlinks` 取「当前真正在跑的二进制」，在**同一
+  目录**建临时文件再 rename 覆盖（`server/internal/cli/update.go`）。全程不写
+  `/usr/local/bin`，因此非 root 用户永不触发 sudo。
+- 原地替换：安装位置与 PATH 都不变，不需要接管旧路径，也不会留下两份副本。
+- 自带 SHA-256 校验；检测到 brew 安装会自动改走 `brew upgrade`。
+
+唯一前提是**二进制所在目录可写**。当年用 sudo 装进 `/usr/local/bin` 的那种会在
+`CreateTemp` 处报 `permission denied`（实测 exit 1，非交互、不卡密码），脚本据此
+识别并回退到 install.sh + `MULTICA_BIN_DIR`。
+
+老版本没有 `update` 子命令，所以先跑 `multica update --help` 探测，避免盲试浪费
+一次网络。升级完成后由收尾阶段统一执行一次 `multica daemon restart`。
+
+### 非 root 用户会卡在 sudo 密码提示（2026-12-15 修复）
+
+**症状**：普通用户（尤其 cron 无人值守）跑脚本，升级 multica CLI 时停在
+
+```
+==> Multica CLI 0.15.0 installed, latest is v0.15.1 — upgrading...
+[sudo] password for tcxy:
+```
+
+**根因**：官方 `install.sh` 的 `install_cli_binary` 把二进制落点定成
+`${MULTICA_BIN_DIR:-/usr/local/bin}`，不可写且系统有 sudo 时直接执行
+`sudo mv`。这条 sudo 分支在提示词里等密码，无终端时一直挂着。
+
+**修复**：常规路径已改走 `multica update`（见上节），根本不经过 install.sh；
+回退路径也显式传 `MULTICA_BIN_DIR`（默认 `$HOME/.local/bin`），安装器因此总是走
+「直接 mv 到用户目录」这一支，永不碰 sudo。回退路径另有三处配套：
+
+1. **目录预检**：调用前 `mkdir -p` 并检查可写；不可写就报错跳过，而不是让它
+   掉进 sudo 分支。
+2. **预先并进 PATH**：安装器结尾用 `command -v multica` 自检，目录不在 PATH
+   时会以 exit 1 收尾（`installed but not found on PATH`），明明装好却记一次
+   失败。所以先把 `MULTICA_BIN_DIR` 前置到 PATH。
+3. **接管旧二进制**：旧版本可能还在 `/usr/local/bin`（当年用 sudo 装的）。
+   装完把旧路径改指向新二进制；目录不可写时只提示，并核对**用户原始 PATH**
+   命中哪一个，必要时打印 `sudo rm -f <旧文件>` 让人手工清理。
+
+> 只判断「脚本自己当前的 PATH」没有意义：脚本会把新目录前置，事后看永远正确，
+> 而用户的交互 shell 仍可能命中旧版。所以核对用的是脚本启动时记下的原 PATH。
 
 ## 问题：为什么旧脚本会失败
 
@@ -165,9 +246,60 @@ daemon 继承 `http_proxy`（2026-09-23 教训）。重启后会核对 daemon �
 
 可用环境变量：`DSH_VERSION`（钉死版本）、`DSH_VERSION_TAG`（`latest`/`next`/`alpha`）、
 `DSH_MULTICA_RUNTIME`（插件目录）、`MULTICA_PROFILE`（默认 `multica`）、
-`AWU_RESOLVER`（解析器路径）、`NPM_REGISTRY`。
+`MULTICA_BIN_DIR`（multica CLI 落点，默认 `$HOME/.local/bin`；指向可写目录即可
+完全避免 sudo）、`AWU_RESOLVER`（解析器路径）、`NPM_REGISTRY`。
 
-## 验证记录（2026-12-14）
+## 验证记录
+
+### 免 root 升级（2026-12-15）
+
+- 用假 `curl`（吐本地 install.sh）+ 假 `sudo`（被调用就写标记并失败）复现：
+  不传 `MULTICA_BIN_DIR` 时，安装器确实执行
+  `sudo mv ... /usr/local/bin/multica`，与实际报障一致；传入后 sudo 零调用，
+  二进制落在 `~/.local/bin`，退出码 0。
+- 端到端跑 `ensure_multica`：旧版在只读目录（模拟 `/usr/local/bin`）时，
+  无 sudo 完成 0.15.0 → 0.15.1，`failures=0`，并明确告警
+  「用户 shell 会先命中旧 multica」。
+- `tests/run-all.sh`：解析器 16 项 + 脚本静态 28 项，共 44 项全通过。
+  对新增的两处传参做变异测试（分别删掉 bash 的 `env MULTICA_BIN_DIR=` 与
+  mjs 的 `{ ...env, MULTICA_BIN_DIR }`），断言均能 FAIL，确认不是空转。
+
+**改用 `multica update` 后的追加验证**
+
+- 源码核对：`server/internal/cli/update.go` 的 `UpdateViaDownloadWithTimeout`
+  在 `filepath.Dir(exePath)` 建临时文件后 rename，不引用 `/usr/local/bin`；
+  `IsBrewInstall` 命中时改走 `brew upgrade`。
+- 实测 1（可写目录）：把 0.12.1 二进制放进可写目录，`multica update` 直接把它
+  替换成 0.15.1，`exit=0`。
+- 实测 2（只读目录）：同目录 `chmod 555` 后再跑，报
+  `create temp file: ... permission denied`，`exit=1`，**不进入 sudo、不挂起**。
+  脚本据此识别并回退 install.sh。
+- 端到端四种情形（新装有/无、可写/只读、update 支持/不支持）均实现
+  「update 优先、失败回退、sudo 零调用」，`failures=0`。
+- `tests/run-all.sh` 现为 50 项。新增断言做变异测试：把
+  `if (await multicaUpdateSupported())` / `if multica_update_supported; then`
+  改成 `if false`、或改回先调安装器，断言均能 FAIL。
+- sudo 检测本身也做了反向验证：往 bash 塞 `{ sudo rm -f ...; }`、往 mjs 塞
+  `run('sudo', [...])`，测试分别报 1 处命中。
+
+### agent 统一到 ~/.local（2026-12-15）
+
+- 用伪造 npm 做端到端，覆盖三种情形：
+  - `migrate`：旧版在 `/old/bin`，日志显示「已从 /old 卸载 → 装到 ~/.local」，
+    最终 `command -v` 命中 `~/.local/bin/codex`，运行输出新版本。
+  - `local`：已在 `~/.local` 时只 `npm install`，**不调用 uninstall**
+    （假 npm 里埋了 `SHOULD_NOT_BE_CALLED` 哨兵，确认未触发）。
+  - 旧前缀不可写：跳过自动卸载、提示手工 `sudo npm uninstall`，
+    并把「PATH 仍命中旧副本」计为 failures=1。
+- 真实 npm 验证：在临时前缀里 `install → uninstall → install` 到另一个前缀，
+  包与 bin 链接均按预期清除与重装。
+- 修掉一个危险 bug：`is_npm_managed` 只做字符串前缀匹配，而 `resolve_path`
+  已把 `/tmp` 解析成 `/private/tmp`，导致「已装在 ~/.local」被误判为 `migrate`
+  并**尝试卸载自己**。两侧规范化后修正。
+- `tests/run-all.sh` 58 项全通过。新增 4×2 条断言，并对 migrate 分支、in-place
+  回退、验证调用点做变异测试，均能 FAIL。
+
+### dsh 版本适配改造（2026-12-14）
 
 - 真机端到端：从 `dsh 0.2.2-rc.1` 自动选版并安装到 `0.3.0-rc.1`，插件
   `pnpm install` + `pnpm check` 通过，`dsh plugin add` 成功，

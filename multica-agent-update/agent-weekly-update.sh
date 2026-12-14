@@ -472,6 +472,14 @@ PROXY_SOCKS="${PROXY_SOCKS:-http://127.0.0.1:7891}"
 MULTICA_PROFILE="${MULTICA_PROFILE:-multica}"
 MULTICA_SERVER_URL="https://mica.os-uat.tcredit.com"
 MULTICA_INSTALL_SH="https://raw.githubusercontent.com/multica-ai/multica/main/scripts/install.sh"
+# multica CLI 的落点。官方 install.sh 的 install_cli_binary 先试
+# ${MULTICA_BIN_DIR:-/usr/local/bin}：不可写且本机有 sudo 时直接 `sudo mv`，
+# 非 root 用户在 cron 或无人值守场景下会永久卡在密码提示（2026-12-15 实测）。
+# 所以这里显式指定用户可写目录，绝不让安装器走进 sudo 分支。
+MULTICA_BIN_DIR="${MULTICA_BIN_DIR:-$LOCAL_BIN}"
+# 记录用户进入本脚本时的原始 PATH：脚本自己会把 $LOCAL_BIN / $MULTICA_BIN_DIR
+# 前置，事后看 PATH 永远「正确」，掩盖了用户 shell 仍命中旧 multica 的事实。
+ORIGINAL_PATH="$PATH"
 RUNTIME_REPO="https://github.com/yujipeng/dsh-multica-runtime"
 
 # dsh 频道与插件版本策略（2026-12 重写，旧 @latest/@next 硬编码已作废）
@@ -994,57 +1002,148 @@ diagnose() {
 }
 
 # ---------------------------------------------------------------------------
-# npm 工具：fresh / in-place / takeover
+# npm 工具：一律装到 ~/.local
 # ---------------------------------------------------------------------------
-
+#
+# 约定（2026-12-15 用户要求）：reasonix / codex / claude / dsh 必须全部安装在
+# 当前用户目录下的 ~/.local，不再接受「跟着原 npm 全局 prefix 原地升级」。
+#
+# 为什么必须这样：多份安装并存时，「哪份在跑」由 PATH 顺序决定。实测机器上
+# /opt/homebrew/bin 排在 ~/.local/bin 之前，于是 npm 把新版本装进 ~/.local 后，
+# `command -v` 仍命中 /opt/homebrew 里的旧版——脚本日志显示升级成功，用户跑的
+# 却是旧二进制。所以「装到哪」必须唯一，并且旧位置要真的清掉。
+#
+# 三种情形：
+#   fresh   没装过            -> 直接装到 ~/.local
+#   local   已在 ~/.local     -> 原地升级（唯一允许 in-place 的情形）
+#   migrate 装在别处          -> 先卸载旧位置，再装到 ~/.local
 PLAN_MODE=""
 PLAN_PREFIX=""
 PLAN_EXISTING=""
 PLAN_REAL=""
+PLAN_OLD_PREFIX=""   # migrate 时旧安装所在的 npm prefix（非 npm 安装时为空）
 
 is_npm_managed() {
-    local real="$1" prefix="$2"
+    local real="$1" prefix="$2" rp
+    [ -n "$prefix" ] || return 1
     case "$real" in
         "$prefix"/lib/node_modules/*) return 0 ;;
+    esac
+    # 两侧都要规范化再比：resolve_path 用 pwd -P 解析过实路径（macOS 上
+    # /tmp -> /private/tmp、/var -> /private/var），而 LOCAL_PREFIX 来自 $HOME，
+    # 未经解析。只做字符串前缀匹配时两侧形式不同就会误判——实测把「已装在
+    # ~/.local」误判成 migrate，进而去卸载自己。
+    rp="$(resolve_path "$prefix/lib/node_modules" 2>/dev/null || true)"
+    case "$real" in
+        "${rp:-$prefix/lib/node_modules}"/*) return 0 ;;
+    esac
+    return 1
+}
+
+# 找出某个真实路径所属的 npm 全局 prefix。
+# 不能只用 `npm prefix -g`：它只报告「当前」全局前缀，而包可能是用 --prefix
+# 装进另一个（比如 Homebrew 的 /opt/homebrew）前缀的。
+npm_prefix_of_path() {
+    local real="$1" dir
+    [ -n "$real" ] || return 1
+    case "$real" in
+        */lib/node_modules/*)
+            dir="${real%%/lib/node_modules/*}"
+            [ -n "$dir" ] && printf '%s\n' "$dir"
+            return 0
+            ;;
     esac
     return 1
 }
 
 decide_install_plan() {
-    local name="$1" existing real prefix
+    local name="$1" existing real prefix old_prefix
     existing="$(command -v "$name" 2>/dev/null)" || existing=""
     if [ -z "$existing" ]; then
         PLAN_MODE=fresh
         PLAN_PREFIX="$LOCAL_PREFIX"
         PLAN_EXISTING=""
         PLAN_REAL=""
+        PLAN_OLD_PREFIX=""
         return 0
     fi
 
     real="$(resolve_path "$existing")"
-    prefix="$(npm_global_prefix || true)"
-
     PLAN_EXISTING="$existing"
     PLAN_REAL="$real"
+    PLAN_PREFIX="$LOCAL_PREFIX"
+    PLAN_OLD_PREFIX=""
 
-    if [ -n "$prefix" ] && is_npm_managed "$real" "$prefix"; then
-        PLAN_MODE=in-place
-        PLAN_PREFIX="$prefix"
-    elif is_npm_managed "$real" "$LOCAL_PREFIX"; then
-        # 已由本脚本装到默认前缀（~/.local 自身也是 npm prefix）
-        PLAN_MODE=in-place
-        PLAN_PREFIX="$LOCAL_PREFIX"
-    else
-        PLAN_MODE=takeover
-        PLAN_PREFIX="$LOCAL_PREFIX"
+    # 已经在 ~/.local 里：原地升级，不动位置
+    if is_npm_managed "$real" "$LOCAL_PREFIX"; then
+        PLAN_MODE=local
+        return 0
     fi
+
+    # 装在别的 npm prefix（Homebrew / 自定义前缀）：记下来，稍后卸载
+    prefix="$(npm_global_prefix || true)"
+    old_prefix="$(npm_prefix_of_path "$real" || true)"
+    PLAN_MODE=migrate
+    if [ -n "$old_prefix" ]; then
+        PLAN_OLD_PREFIX="$old_prefix"
+    elif [ -n "$prefix" ] && is_npm_managed "$real" "$prefix"; then
+        PLAN_OLD_PREFIX="$prefix"
+    fi
+    return 0
+}
+
+# 安装后校验：PATH 上实际命中的必须是 ~/.local 里那一份。
+# 不走这个校验就会出现「装在 A、跑的是 B」——脚本说升级成功，用户仍是旧版。
+verify_tool_in_local() {
+    local name="$1" old="$2" hit want
+    # dry-run 什么都没装，此时的「命中旧位置」是必然结果，不是问题
+    [ "$DRY_RUN" = 1 ] && return 0
+
+    hit="$(command -v "$name" 2>/dev/null || true)"
+    want="$LOCAL_BIN/$name"
+    if [ -z "$hit" ]; then
+        log "!! $name 安装后不在 PATH 上"
+        return 0
+    fi
+    if [ "$(resolve_path "$hit")" = "$(resolve_path "$want")" ]; then
+        return 0
+    fi
+
+    # 这是硬失败：用户要求「全部装在 ~/.local」，而此刻跑的是别处的副本。
+    # 只打日志会被人当噪音忽略，所以计入 failures 让退出码反映真实状态。
+    failures=$((failures + 1))
+    log "!! $name 未落在 ${LOCAL_PREFIX}：PATH 命中 ${hit}"
+    if [ -n "$old" ] && [ "$hit" = "$old" ]; then
+        log "   旧位置的副本仍在，可能是 $LOCAL_BIN 没排在 $(dirname "$hit") 之前"
+    fi
+    log "   请把 $LOCAL_BIN 前置到 PATH，或删除 $hit"
+}
+
+# 从旧前缀卸载某个全局包。返回 0 表示「已经不在那里了」（成功或本来就没有）。
+uninstall_npm_pkg() {
+    local pkg="$1" prefix="$2"
+    [ -n "$prefix" ] || return 0
+    [ -d "$prefix" ] || return 0
+    if [ "$DRY_RUN" = 1 ]; then
+        log "[dry-run] npm uninstall -g $pkg --prefix=$prefix"
+        return 0
+    fi
+    # 前缀多半由包管理器（Homebrew）拥有，普通用户写不了：这时不硬来，
+    # 交给调用方提示用户手工 sudo npm uninstall，绝不在这里自动提权。
+    if ! can_write_dir "$prefix/lib/node_modules" && ! can_write_dir "$prefix/bin"; then
+        log "!! 无法写旧前缀 ${prefix}（多由 Homebrew 拥有），跳过自动卸载 ${pkg}"
+        log "   请手工执行：sudo npm uninstall -g $pkg --prefix=$prefix"
+        return 1
+    fi
+    npm uninstall -g "$pkg" --prefix="$prefix" >/dev/null 2>&1
 }
 
 takeover_cmd() {
     # 注意：bash 3.2 下 `local a="$1" b="$a"` 中 b 引用不到同一行的 a（set -u 会报
     # unbound variable），所以必须分行赋值。
-    local name="$1" old="$2"
-    local new="$LOCAL_BIN/$name"
+    # 第三个参数是可选的落点（multica 可能装在自定义 MULTICA_BIN_DIR）。
+    local name="$1" old="$2" new="${3:-}"
+    [ -n "$new" ] || new="$LOCAL_BIN/$name"
     [ -n "$old" ] || return 0
     [ "$(resolve_path "$old")" = "$(resolve_path "$new")" ] && return 0
 
@@ -1055,7 +1154,7 @@ takeover_cmd() {
     fi
 
     if ! can_write_dir "$(dirname "$old")"; then
-        log "!! 无法写 $(dirname "$old")，未接管；请确保 $LOCAL_BIN 在 PATH 最前"
+        log "!! 无法写 $(dirname "$old")，未接管；请确保 $(dirname "$new") 在 PATH 最前"
         return 0
     fi
 
@@ -1091,27 +1190,28 @@ ensure_npm_tool() {
 
     decide_install_plan "$name"
     local mode="$PLAN_MODE" prefix="$PLAN_PREFIX" existing="$PLAN_EXISTING" real="$PLAN_REAL"
+    local old_prefix="$PLAN_OLD_PREFIX"
     local before=""
     [ -n "$existing" ] && before="$(tool_version "$name")"
 
     log "==> $name 安装方式=${mode}，prefix=$prefix"
     [ -n "$existing" ] && log "    现有命令: $existing -> $real"
+    [ "$mode" = migrate ] && log "    需要迁移到 ${LOCAL_PREFIX}（旧位置：${old_prefix:-非 npm 安装}）"
+
+    # migrate：先把旧位置的安装卸掉，避免两份并存导致 PATH 命中旧版。
+    # 卸载失败不阻断安装——先把新版装好更重要，旧副本再提示手工清理。
+    if [ "$mode" = migrate ] && [ -n "$old_prefix" ]; then
+        if uninstall_npm_pkg "$pkg" "$old_prefix"; then
+            log "==> 已从 $old_prefix 卸载 $pkg"
+        else
+            log "!! 旧位置 $old_prefix 未能卸载，安装后可能出现两份并存"
+        fi
+    fi
 
     if ! npm_install "$pkg" "$prefix" "$secs"; then
-        if [ "$mode" = in-place ] && ! can_write_dir "$prefix/lib/node_modules"; then
-            log "!! 全局 prefix 写入失败，回退到 $LOCAL_PREFIX"
-            prefix="$LOCAL_PREFIX"
-            mode="takeover"
-            if ! npm_install "$pkg" "$prefix" "$secs"; then
-                failures=$((failures + 1))
-                log "!! $name 安装失败"
-                return 0
-            fi
-        else
-            failures=$((failures + 1))
-            log "!! $name 安装失败"
-            return 0
-        fi
+        failures=$((failures + 1))
+        log "!! $name 安装失败"
+        return 0
     fi
 
     # npm 偶发丢失 bin 链接：命令不在 PATH 就重装一次
@@ -1124,13 +1224,18 @@ ensure_npm_tool() {
         fi
     fi
 
-    if [ "$mode" = takeover ]; then
+    # migrate 但旧位置不是 npm 管理的（standalone / brew / 单文件）：
+    # 没有 --prefix 可卸载，只能把旧命令路径改指向新装的 bin。
+    # 例如 claude 曾被装成 ~/.local/share/claude/versions/x 的软链。
+    if [ "$mode" = migrate ] && [ -z "$old_prefix" ]; then
         takeover_cmd "$name" "$existing"
     fi
 
     local after
     after="$(tool_version "$name")"
     log "==> $name 版本: ${before:-(未安装)} -> ${after:-(未知)}（命令 $(command -v "$name" 2>/dev/null || echo 未找到)）"
+
+    verify_tool_in_local "$name" "$existing"
 }
 
 # ---------------------------------------------------------------------------
@@ -1249,6 +1354,7 @@ ensure_dsh() {
 
     decide_install_plan dsh
     local mode="$PLAN_MODE" prefix="$PLAN_PREFIX" existing="$PLAN_EXISTING" real="$PLAN_REAL"
+    local old_prefix="$PLAN_OLD_PREFIX"
     local before
     before="$(dsh_current_version)"
 
@@ -1256,6 +1362,7 @@ ensure_dsh() {
     if [ -n "$existing" ]; then
         log "    现有命令: $existing -> ${real}（当前版本 ${before:-未知}）"
     fi
+    [ "$mode" = migrate ] && log "    需要迁移到 ${LOCAL_PREFIX}（旧位置：${old_prefix:-非 npm 安装}）"
 
     local target
     if ! target="$(resolve_dsh_target "$range")"; then
@@ -1266,20 +1373,24 @@ ensure_dsh() {
     [ -n "$target" ] || target="latest"
 
     if [ "$DRY_RUN" = 1 ]; then
+        if [ "$mode" = migrate ] && [ -n "$old_prefix" ]; then
+            log "[dry-run] 将执行: npm uninstall -g $DSH_NPM_PACKAGE --prefix=$old_prefix"
+        fi
         log "[dry-run] 将执行: npm install -g $DSH_NPM_PACKAGE@$target --prefix=$prefix --allow-scripts=$DSH_ALLOW_SCRIPTS"
         return 0
     fi
 
+    # migrate：先卸掉旧位置，避免两份并存时 PATH 仍命中旧版
+    if [ "$mode" = migrate ] && [ -n "$old_prefix" ]; then
+        if uninstall_npm_pkg "$DSH_NPM_PACKAGE" "$old_prefix"; then
+            log "==> 已从 $old_prefix 卸载 $DSH_NPM_PACKAGE"
+        else
+            log "!! 旧位置 $old_prefix 未能卸载，安装后可能出现两份并存"
+        fi
+    fi
+
     local rc=0 attempted="$target"
     dsh_install_version "$target" "$prefix" "$secs" || rc=$?
-
-    if [ "$rc" -ne 0 ] && [ "$mode" = in-place ] && ! can_write_dir "$prefix/lib/node_modules"; then
-        log "!! 全局 prefix 写入失败，回退到 $LOCAL_PREFIX"
-        prefix="$LOCAL_PREFIX"
-        mode="takeover"
-        rc=0
-        dsh_install_version "$target" "$prefix" "$secs" || rc=$?
-    fi
 
     # 回滚：目标版本装不上时，排除它再选一个次优版本
     if [ "$rc" -ne 0 ]; then
@@ -1323,6 +1434,8 @@ ensure_dsh() {
     local after
     after="$(dsh_current_version)"
     log "==> dsh 版本: ${before:-(未安装)} -> ${after:-(未知)}（命令 $(command -v dsh 2>/dev/null || echo 未找到)）"
+
+    verify_tool_in_local dsh "$existing"
 
     # 自检：实际装上的版本必须仍落在插件范围内，否则后面 plugin add 必被拒
     if [ -n "$after" ] && [ -n "$range" ]; then
@@ -1608,8 +1721,78 @@ multica_version() {
     multica version 2>/dev/null | head -n 1
 }
 
+# 安装器把二进制放进 $MULTICA_BIN_DIR，并在结尾用 `command -v multica` 自检；
+# 目录不在 PATH 上时它会以 exit 1 收尾（“installed but not found on PATH”），
+# 明明装好了却被记成失败。所以先把它塞进 PATH。
+multica_bin_on_path() {
+    [ -d "$MULTICA_BIN_DIR" ] || return 0
+    case ":$PATH:" in
+        *":$MULTICA_BIN_DIR:"*) return 0 ;;
+    esac
+    PATH="$MULTICA_BIN_DIR:$PATH"
+    export PATH
+}
+
+# multica CLI 自带 `update` 子命令，是比官方 install.sh 更适合的升级路径：
+#   - 它用 selfexec.Resolve + EvalSymlinks 取「当前真正在跑的二进制」，在同一目录
+#     建临时文件再 rename 覆盖（server/internal/cli/update.go），全程不写
+#     /usr/local/bin，因此非 root 用户永不触发 sudo；
+#   - 原地替换，PATH 与已有安装位置都不变，不需要接管旧路径；
+#   - 自带 SHA-256 校验、brew 安装自动走 brew upgrade。
+# 唯一前提是二进制所在目录可写：当年用 sudo 装进 /usr/local/bin 的那种，
+# 会在 CreateTemp 处报 permission denied（实测 exit 1，非交互、不卡密码）。
+# 所以策略是：先试 `multica update`，失败再回退官方 install.sh + MULTICA_BIN_DIR。
+
+# 老版本没有 update 子命令时不能盲试（会以 unknown command 失败并浪费一次网络）。
+multica_update_supported() {
+    command -v multica >/dev/null 2>&1 || return 1
+    multica update --help >/dev/null 2>&1
+}
+
+# 原地升级。成功返回 0；失败返回非 0，由调用方决定是否回退安装器。
+multica_cli_update() {
+    local before after rc=0
+    before="$(multica_version)"
+    log "==> multica CLI 原地升级: multica update"
+    # 直连跑一次，输出直通终端（run_cmd 会 tee 到日志）。
+    # 不用 retry_net：它把任何失败都描述成「直连失败」，而这里最常见的失败是
+    # 二进制目录不可写（当年 sudo 装进 /usr/local/bin），重试纯属浪费流量。
+    # 记录本轮开始前的日志行数，只为区分「本次」的 permission denied——
+    # 直接 tail 日志会把上一轮的历史报错也算进来，造成误判。
+    local log_start=0
+    [ -f "$LOG_FILE" ] && log_start="$(wc -l <"$LOG_FILE" 2>/dev/null | tr -d ' ')"
+    run_cmd 900 multica update || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        # 从本轮新增的日志判断失败类型，给一句比「直连失败」准确的说明
+        if [ "$(tail -n +$(( ${log_start:-0} + 1 )) "$LOG_FILE" 2>/dev/null | grep -ci 'permission denied')" -gt 0 ] 2>/dev/null; then
+            log "!! multica update 无法写入自身目录（该二进制可能是 sudo 安装的），改走回退安装器"
+        elif [ "$proxy_ok" = 1 ]; then
+            log "!! multica update 失败，改用代理 $PROXY_HTTP 重试一次"
+            rc=0
+            run_cmd 900 --proxy multica update || rc=$?
+        fi
+    fi
+    after="$(multica_version)"
+    log "==> multica 版本: ${before:-未知} -> ${after:-未知}"
+    return "$rc"
+}
+
 run_multica_installer() {
+    # MULTICA_BIN_DIR 必须导出给安装器：不传时它会先试 /usr/local/bin，
+    # 不可写就 `sudo mv`，在非 root 用户（尤其是 cron）下直接卡死等密码。
+    # 这里同时保证目录存在且可写，把安装器逼到「直接 mv 到用户目录」这一支。
+    if [ "$DRY_RUN" = 1 ]; then
+        log "[dry-run] mkdir -p $MULTICA_BIN_DIR && MULTICA_BIN_DIR=$MULTICA_BIN_DIR curl -fsSL $MULTICA_INSTALL_SH | bash"
+        return 0
+    fi
+    if ! mkdir -p "$MULTICA_BIN_DIR" 2>/dev/null || [ ! -w "$MULTICA_BIN_DIR" ]; then
+        log "!! multica 安装目录不可写: ${MULTICA_BIN_DIR}（请设置 MULTICA_BIN_DIR 指向可写目录）"
+        return 1
+    fi
+    multica_bin_on_path
+    # 管道右侧的 bash 继承父进程环境，因此 MULTICA_BIN_DIR 会一路传到安装器里。
     retry_net 900 "multica install.sh" \
+        env MULTICA_BIN_DIR="$MULTICA_BIN_DIR" \
         bash -c "curl -fsSL $MULTICA_INSTALL_SH | bash"
 }
 
@@ -1621,17 +1804,71 @@ daemon_running() {
     [ "$rc" -eq 0 ]
 }
 
+# 安装/接管之后核对：PATH 上实际命中的 multica 必须是 $MULTICA_BIN_DIR 里那个。
+# 旧版本常装在 /usr/local/bin（需要 sudo 才能删），若用户 shell 的 PATH 把该目录
+# 排在 ~/.local/bin 之前，会一直跑旧二进制——脚本内看着升级成功，用户却是旧版。
+#
+# 只在「回退安装器」后调用：install.sh 会把新二进制写进 $MULTICA_BIN_DIR，
+# 此时与 PATH 命中路径不一致就意味着用户仍在跑旧的。/usr/local/bin 里的
+# 旧副本是否还存在，也可以据此提醒手工清理。
+# 原地 `multica update` 不走这里：它替换的就是 PATH 上那个文件本身，
+# 路径本来就该和 $MULTICA_BIN_DIR 不同，按这里的规则判断只会误报。
+verify_multica_resolution() {
+    local want hit=""
+    local dir
+    # dry-run 什么都没装，此时的「命中旧版本」是必然结果，不是问题
+    [ "$DRY_RUN" = 1 ] && return 0
+    want="$MULTICA_BIN_DIR/multica"
+    # 在用户原始 PATH 上找，而不是脚本改过的 PATH
+    local IFS=":"
+    for dir in $ORIGINAL_PATH; do
+        [ -n "$dir" ] || continue
+        if [ -f "$dir/multica" ] && [ -x "$dir/multica" ]; then
+            hit="$dir/multica"
+            break
+        fi
+    done
+    [ -n "$hit" ] || return 0
+    [ "$(resolve_path "$hit")" = "$(resolve_path "$want")" ] && return 0
+    log "!! 用户 shell 会先命中 ${hit}（不是 ${want}）：那里仍是旧版本 multica"
+    log "   请把 $MULTICA_BIN_DIR 排在 $(dirname "$hit") 之前，或删除旧文件：sudo rm -f $hit"
+}
+
 ensure_multica() {
     if command -v multica >/dev/null 2>&1; then
-        local before after
-        before="$(multica_version)"
-        log "==> multica 已安装，运行官方安装器升级 CLI"
+        local existing
+        existing="$(command -v multica 2>/dev/null || true)"
+
+        # 首选 CLI 自带 update：原地替换、免 root、不动 PATH。
+        if multica_update_supported; then
+            if [ "$DRY_RUN" = 1 ]; then
+                log "[dry-run] multica update（原地升级，免 root）"
+                return 0
+            fi
+            if multica_cli_update; then
+                # 原地升级不改安装位置，PATH 命中的仍是同一个文件，无需核对
+                return 0
+            fi
+            log "!! multica update 未能完成，回退官方安装器（会装到 MULTICA_BIN_DIR）"
+        else
+            log "==> 当前 multica 不支持 update 子命令，直接走官方安装器"
+        fi
+
+        # 回退：旧版本没有 update，或 update 因权限/网络失败。
         if ! run_multica_installer; then
             failures=$((failures + 1))
             log "!! multica 升级失败，继续后续步骤"
+            return 0
         fi
-        after="$(multica_version)"
-        log "==> multica 版本: ${before:-未知} -> ${after:-未知}"
+        multica_bin_on_path
+        # 安装器只写 $MULTICA_BIN_DIR。旧版本若还在 /usr/local/bin，PATH 里
+        # 可能仍先命中旧路径，于是「升级了但版本没变」，故把旧路径改指向新二进制。
+        # 先确认新二进制真的落盘：macOS 走 Homebrew 分支时不写该目录，
+        # 此时接管会指向不存在的文件，反而把 multica 弄坏。
+        if [ -x "$MULTICA_BIN_DIR/multica" ]; then
+            takeover_cmd multica "$existing" "$MULTICA_BIN_DIR/multica"
+        fi
+        verify_multica_resolution
         return 0
     fi
 
@@ -1641,11 +1878,13 @@ ensure_multica() {
         log "!! multica 安装失败"
         return 0
     fi
+    multica_bin_on_path
     if [ "$DRY_RUN" != 1 ] && ! command -v multica >/dev/null 2>&1; then
         failures=$((failures + 1))
         log "!! 安装器执行完成但未找到 multica 命令，请检查 PATH"
         return 0
     fi
+    verify_multica_resolution
 
     log "==> multica setup self-host --server-url $MULTICA_SERVER_URL --app-url $MULTICA_SERVER_URL"
     if ! run_cmd 600 multica setup self-host \

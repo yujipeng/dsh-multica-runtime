@@ -178,5 +178,206 @@ for f in agent-weekly-update.sh agent-weekly-update.mjs; do
     fi
 done
 
+echo "== multica 升级不得依赖 root =="
+# 2026-12-15：非 root 用户跑脚本时卡在 `[sudo] password for ...`。
+# 根因是官方 install.sh 的 install_cli_binary 先试 /usr/local/bin，不可写就
+# `sudo mv`。脚本必须显式传 MULTICA_BIN_DIR（用户可写目录），否则该分支必现。
+for pair in "agent-weekly-update.sh:bash" "agent-weekly-update.mjs:mjs"; do
+    f="${pair%%:*}"
+    label="${pair##*:}"
+    check_has "$f" 'MULTICA_BIN_DIR' "$label: 显式指定 multica 安装目录"
+    # 必须在「安装器调用处」传参，而不只是定义了这个变量：只看定义会放过
+    # 「定义了却没传」的回归（那正是 2026-12-15 的 bug）。
+    # bash 走 `env MULTICA_BIN_DIR=...`，mjs 走子进程 env 合并
+    # （简写 `{ ...env, MULTICA_BIN_DIR }` 也算）。
+    if python3 - "$f" <<'PY'
+import re, sys
+src = open(sys.argv[1], encoding='utf-8').read()
+# 截出安装器函数体：从函数头到第一个顶格的 }
+m = re.search(r'^(?:run_multica_installer\(\)|async function runMulticaInstaller\()', src, re.M)
+body = ''
+if m:
+    rest = src[m.end():]
+    end = re.search(r'^}', rest, re.M)
+    body = rest[:end.start()] if end else rest
+# 只认两种真正的传参写法：
+#   bash: env MULTICA_BIN_DIR=...
+#   mjs : env: { ...env, MULTICA_BIN_DIR }（配置对象里带该键）
+# 只剥掉整行注释（行内剥 `//` 会把 https:// 也吃掉，吞掉后面的代码行）；
+# 再剥 ${VAR} 展开，避免可写性检查里的 ${MULTICA_BIN_DIR} 假阳性。
+body = '\n'.join('' if re.match(r'\s*(#|//)', ln) else ln for ln in body.split('\n'))
+body = re.sub(r'\$\{[A-Za-z_][A-Za-z0-9_]*\}', '', body)
+passed = bool(re.search(r'env\s+MULTICA_BIN_DIR=', body)
+              or re.search(r'env\s*:\s*\{[^}]*\bMULTICA_BIN_DIR\b', body))
+sys.exit(0 if passed else 1)
+PY
+    then
+        ok "$label: MULTICA_BIN_DIR 传给安装器"
+    else
+        bad "$label: MULTICA_BIN_DIR 未传给安装器（会退回 /usr/local/bin 并 sudo）"
+    fi
+    # 只判「真的执行 sudo」：注释里解释成因、以及打印给用户的 `sudo rm -f ...`
+    # 提示都不算（后者是让人手工清旧文件，脚本自己不执行）。
+    # 用输出而不是退出码：heredoc 里 print 的 0 会混进测试输出，也永远为成功。
+    sudo_calls="$(python3 - "$f" <<'PY'
+import re, sys
+bad = 0
+# 只认「sudo 处于命令位置」的写法，两类都算执行：
+#   bash: sudo mv ... / cmd && sudo ... / $(sudo ...)
+#   mjs : run('sudo', [...]) 这类把命令名写成字符串的调用
+bash_exec = re.compile(r'(?:^|[;|&{(]|\bthen\b|\bdo\b|\$\(|`)\s*sudo\s+\S')
+js_exec = re.compile(r"\b(?:run|spawn|spawnSync|execFile|exec)\s*\(\s*[\x27\x22]sudo[\x27\x22]")
+for line in open(sys.argv[1], encoding='utf-8'):
+    if line.lstrip().startswith('#') or line.lstrip().startswith('//'):
+        continue
+    if bash_exec.search(line) or js_exec.search(line):
+        bad += 1
+print(bad)
+PY
+    )"
+    if [ "${sudo_calls:-0}" -eq 0 ]; then
+        ok "$label: 脚本内不执行 sudo"
+    else
+        bad "$label: 脚本内执行了 sudo（无人值守场景会卡密码，命中 ${sudo_calls} 处）"
+    fi
+    # 旧 multica 装在 /usr/local/bin 时，必须把它改指向新二进制，否则跑的还是旧版
+    if grep -qE 'takeover_cmd multica|takeoverCommand\(.multica' "$f" 2>/dev/null; then
+        ok "$label: 升级后接管旧 multica 路径"
+    else
+        bad "$label: 未接管旧 multica 路径（PATH 可能仍命中旧版）"
+    fi
+    if grep -qE 'verify_multica_resolution|verifyMulticaResolution' "$f" 2>/dev/null; then
+        ok "$label: 核对用户 PATH 命中的 multica"
+    else
+        bad "$label: 缺少用户 PATH 命中核对"
+    fi
+done
+
+echo "== multica 优先原地 update，install.sh 仅作回退 =="
+# 2026-12-15 用户要求：用 `multica update` 在原有 CLI 上升级，再 daemon restart。
+# update 找 selfexec.Resolve + 同目录 rename，免 root 且不动 PATH；install.sh 只
+# 在 update 不可用（老版本）或失败（目录不可写）时才该登场。
+for pair in "agent-weekly-update.sh:bash" "agent-weekly-update.mjs:mjs"; do
+    f="${pair%%:*}"
+    label="${pair##*:}"
+    check_has "$f" 'multica update' "$label: 调用 multica update"
+    if grep -qE 'multica_update_supported|multicaUpdateSupported' "$f" 2>/dev/null; then
+        ok "$label: 探测 update 子命令是否存在"
+    else
+        bad "$label: 未探测 update 支持（老版本会盲试失败）"
+    fi
+    # 优先级：update 必须在「受 update 支持探测保护的 if 分支」里调用，
+    # 且该分支出现在 run_multica_installer 之前。
+    # 只比出现位置不够：把条件改成 if(false)/if false 时，分支体里的调用字样
+    # 仍在前，会被误判为「优先」（变异测试实测漏网）。
+    if python3 - "$f" <<'PY'
+import re, sys
+src = open(sys.argv[1], encoding='utf-8').read()
+m = re.search(r'^(?:ensure_multica\(\)|async function ensureMultica\(\))\s*\{?', src, re.M)
+if not m:
+    sys.exit(1)
+rest = src[m.end():]
+end = re.search(r'^}', rest, re.M)
+body = rest[:end.start()] if end else rest
+# 守卫条件：bash 用 multica_update_supported，mjs 用 await multicaUpdateSupported()
+# bash 是 `if cond; then`，js 是 `if (cond) {`，两种都要认
+guard = re.search(
+    r'if\s*\(?\s*(?:await\s+)?(multica_update_supported|multicaUpdateSupported)\s*\(?\s*\)*\s*;?\s*(?:then|\{)',
+    body)
+if not guard:
+    sys.exit(1)
+# 守卫分支体内必须真的调用 update
+inner = body[guard.end():]
+inner_end = re.search(r'\n(?:    |  )\}', inner)
+inner = inner[:inner_end.start()] if inner_end else inner
+if not re.search(r'multica_cli_update|multicaCliUpdate', inner):
+    sys.exit(1)
+# 且该守卫要出现在安装器调用之前
+i_guard = guard.start()
+i_install = min([body.find(x) for x in ('run_multica_installer', 'runMulticaInstaller')
+                 if body.find(x) >= 0] or [-1])
+sys.exit(0 if (i_install >= 0 and i_guard < i_install) else 1)
+PY
+    then
+        ok "$label: update 优先于 install.sh"
+    else
+        bad "$label: update 未排在 install.sh 之前"
+    fi
+done
+
+echo "== agent 一律装到 ~/.local =="
+# 2026-12-15 用户要求：reasonix/codex/claude/dsh 必须全部装在 ~/.local；
+# 装在别处的要先卸载再重装。多份并存时 PATH 顺序决定「谁在跑」，
+# 实测 /opt/homebrew/bin 排在 ~/.local/bin 之前，导致新版装上却不生效。
+for pair in "agent-weekly-update.sh:bash" "agent-weekly-update.mjs:mjs"; do
+    f="${pair%%:*}"
+    label="${pair##*:}"
+    if grep -qE "mode: 'migrate'|PLAN_MODE=migrate|mode='migrate'" "$f" 2>/dev/null; then
+        ok "$label: 有 migrate 迁移模式"
+    else
+        bad "$label: 缺少 migrate 模式（装在别处时不会迁到 ~/.local）"
+    fi
+    if grep -qE 'npm uninstall -g|uninstallNpmPkg|uninstall_npm_pkg' "$f" 2>/dev/null; then
+        ok "$label: 迁移前卸载旧位置"
+    else
+        bad "$label: 迁移前未卸载旧位置"
+    fi
+    if python3 - "$f" <<'PY'
+import re, sys
+src = open(sys.argv[1], encoding='utf-8').read()
+# bash 定义: verify_tool_in_local() {   mjs 定义: function verifyToolInLocal(
+defs = [m.start() for m in re.finditer(
+    r'(?:^verify_tool_in_local\(\)\s*\{|^function verifyToolInLocal\s*\()', src, re.M)]
+if not defs:
+    sys.exit(1)
+# 调用点：排除定义那一行
+calls = 0
+for line in src.split('\n'):
+    st = line.strip()
+    if re.match(r'verify_tool_in_local ', st) or re.match(r'^verifyToolInLocal\(', st):
+        calls += 1
+sys.exit(0 if calls > 0 else 1)
+PY
+    then
+        ok "$label: 安装后校验落在 ~/.local"
+    else
+        bad "$label: 缺少 ~/.local 落点校验（或有定义无调用）"
+    fi
+    # 非 npm 安装（standalone/brew）没有 --prefix 可卸，必须接管旧命令路径
+    if python3 - "$f" <<'PY'
+import re, sys
+src = open(sys.argv[1], encoding='utf-8').read()
+lines = src.split('\n')
+ok = False
+for i, line in enumerate(lines):
+    # 找到「migrate + oldPrefix 为空」这个条件
+    flat = line.replace('"', '').replace("'", '')
+    is_migrate = 'migrate' in flat and ('old_prefix' in flat or 'oldPrefix' in flat)
+    if not is_migrate:
+        continue
+    has_neg = ('-z $old_prefix' in flat.replace(' ', ' ')
+               or '!plan.oldPrefix' in flat.replace(' ', ''))
+    if not has_neg:
+        continue
+    # 该条件之后 8 行内必须出现 takeover
+    window = '\n'.join(lines[i:i + 8])
+    if 'takeover_cmd' in window or 'takeoverCommand' in window:
+        ok = True
+        break
+sys.exit(0 if ok else 1)
+PY
+    then
+        ok "$label: 非 npm 安装迁移时接管旧路径"
+    else
+        bad "$label: 非 npm 安装（standalone）迁移后未接管旧命令"
+    fi
+    # 不允许再出现「跟着原 prefix 原地升级」
+    if grep -qE "PLAN_MODE=in-place|mode: 'in-place'" "$f" 2>/dev/null; then
+        bad "$label: 仍有 in-place（会跟着旧 prefix 升级，违反统一 ~/.local）"
+    else
+        ok "$label: 已移除 in-place 旧 prefix 分支"
+    fi
+done
+
 printf '\n== 结果: %d 通过, %d 失败 ==\n' "$pass" "$fail"
 [ "$fail" -eq 0 ] || exit 1

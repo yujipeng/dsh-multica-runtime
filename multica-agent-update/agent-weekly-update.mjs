@@ -484,6 +484,10 @@ const LOCAL_BIN = IS_WIN ? LOCAL_PREFIX : path.join(LOCAL_PREFIX, 'bin');
 const LOG_DIR = path.join(LOCAL_PREFIX, 'state');
 const LOG_FILE = path.join(LOG_DIR, 'weekly-update.log');
 
+// 用户进入本脚本时的原始 PATH。脚本自己会把 LOCAL_BIN / MULTICA_BIN_DIR 前置，
+// 事后再看 PATH 永远「正确」，会掩盖用户 shell 仍命中旧 multica 的事实。
+const ORIGINAL_PATH = process.env.PATH || '';
+
 const NPM_REGISTRY = 'https://registry.npmmirror.com/';
 const PROXY_HTTP = process.env.PROXY_HTTP || 'http://127.0.0.1:7890';
 const PROXY_SOCKS = process.env.PROXY_SOCKS || 'socks5://127.0.0.1:7891';
@@ -495,6 +499,11 @@ const MULTICA_INSTALL_SH =
   'https://raw.githubusercontent.com/multica-ai/multica/main/scripts/install.sh';
 const MULTICA_INSTALL_PS1 =
   'https://raw.githubusercontent.com/multica-ai/multica/main/scripts/install.ps1';
+// multica CLI 的落点。官方 install.sh 的 install_cli_binary 先试
+// ${MULTICA_BIN_DIR:-/usr/local/bin}：不可写而本机有 sudo 时直接 `sudo mv`，
+// 非 root 用户在 cron 或无人值守场景下会永久卡在密码提示（2026-12-15 实测）。
+// 所以这里显式指定用户可写目录，绝不让安装器走进 sudo 分支。
+const MULTICA_BIN_DIR = process.env.MULTICA_BIN_DIR || LOCAL_BIN;
 const RUNTIME_REPO = 'https://github.com/yujipeng/dsh-multica-runtime';
 
 // dsh 频道配置（与本目录 bash 脚本一致，可用环境变量覆盖）。
@@ -684,6 +693,18 @@ function ensureLocalBinOnPath() {
   const dirs = (process.env.PATH || '').split(path.delimiter).filter(Boolean);
   if (!dirs.includes(LOCAL_BIN)) {
     process.env.PATH = [LOCAL_BIN, ...dirs].join(path.delimiter);
+  }
+}
+
+/**
+ * 安装器把二进制放进 MULTICA_BIN_DIR；用户自定义该目录时它可能不在 PATH 上，
+ * 紧接着的 which('multica') 会误判为「装完找不到命令」。
+ */
+function ensureMulticaBinOnPath() {
+  if (IS_WIN) return;
+  const dirs = (process.env.PATH || '').split(path.delimiter).filter(Boolean);
+  if (!dirs.includes(MULTICA_BIN_DIR)) {
+    process.env.PATH = [MULTICA_BIN_DIR, ...dirs].join(path.delimiter);
   }
 }
 
@@ -1069,7 +1090,12 @@ function npmGlobalNodeModules(prefix) {
 }
 
 function isNpmManaged(real, prefix) {
-  return Boolean(real && prefix && isInside(real, npmGlobalNodeModules(prefix)));
+  if (!real || !prefix) return false;
+  // 两侧都要规范化再比：real 来自 realpathSafe（已解析软链，macOS 上
+  // /tmp -> /private/tmp），而 prefix 来自 $HOME 未经解析。只比字符串时
+  // 形式不同就会误判——实测把「已装在 ~/.local」当成 migrate 去卸载自己。
+  return isInside(real, npmGlobalNodeModules(prefix)) ||
+    isInside(real, realpathSafe(npmGlobalNodeModules(prefix)));
 }
 
 /** 默认安装前缀下，该工具的可执行文件落点 */
@@ -1078,34 +1104,104 @@ function localBinFor(name) {
 }
 
 /**
- * 决定安装方式：
- *   fresh    未安装            -> 装到 ~/.local
- *   in-place 已由 npm 管理     -> 用原 npm 全局 prefix 原地升级
- *   takeover 已安装但非 npm    -> 装到 ~/.local，并接管原命令路径
+ * 找出某个真实路径所属的 npm 全局 prefix。
+ * 不能只用 npm prefix -g：它只报告「当前」全局前缀，而包可能是用 --prefix
+ * 装进另一个（比如 Homebrew 的 /opt/homebrew）前缀的。
+ */
+function npmPrefixOfPath(real) {
+  if (!real) return null;
+  const marker = `${path.sep}lib${path.sep}node_modules${path.sep}`;
+  const idx = real.indexOf(marker);
+  return idx > 0 ? real.slice(0, idx) : null;
+}
+
+/**
+ * 决定安装方式（2026-12-15 用户要求：一律装到 ~/.local）：
+ *   fresh   未安装          -> 直接装到 ~/.local
+ *   local   已在 ~/.local   -> 原地升级（唯一允许 in-place 的情形）
+ *   migrate 装在别处        -> 先卸载旧位置，再装到 ~/.local
+ *
+ * 为什么不跟着原 prefix 原地升级：多份并存时「哪份在跑」由 PATH 决定。实测机器
+ * 上 /opt/homebrew/bin 排在 ~/.local/bin 之前，装进 ~/.local 的新版根本不会被
+ * command -v 命中——日志显示升级成功，用户跑的还是旧二进制。
  */
 function decideInstallPlan(name) {
   const existing = which(name);
   const real = existing ? realpathSafe(existing) : null;
   const globalPrefix = getNpmGlobalPrefix();
   if (!existing) {
-    return { mode: 'fresh', prefix: LOCAL_PREFIX, existing: null, real: null, globalPrefix };
+    return { mode: 'fresh', prefix: LOCAL_PREFIX, existing: null, real: null, globalPrefix, oldPrefix: null };
   }
-  if (isNpmManaged(real, globalPrefix)) {
-    return { mode: 'in-place', prefix: globalPrefix, existing, real, globalPrefix };
-  }
-  // 已由本脚本装到默认前缀（~/.local 自身也是 npm prefix）
+
+  // 已经在 ~/.local 里：原地升级，不动位置
   if (isNpmManaged(real, LOCAL_PREFIX)) {
-    return { mode: 'in-place', prefix: LOCAL_PREFIX, existing, real, globalPrefix };
+    return { mode: 'local', prefix: LOCAL_PREFIX, existing, real, globalPrefix, oldPrefix: null };
   }
-  return { mode: 'takeover', prefix: LOCAL_PREFIX, existing, real, globalPrefix };
+
+  // 装在别的 npm prefix（Homebrew / 自定义前缀）：记下来，稍后卸载
+  let oldPrefix = npmPrefixOfPath(real);
+  if (!oldPrefix && isNpmManaged(real, globalPrefix)) oldPrefix = globalPrefix;
+
+  return { mode: 'migrate', prefix: LOCAL_PREFIX, existing, real, globalPrefix, oldPrefix };
+}
+
+/**
+ * 从旧前缀卸载某个全局包。返回 true 表示「已经不在那里了」。
+ * 前缀多由包管理器（Homebrew）拥有，普通用户写不了：这时不硬来，
+ * 提示用户手工 sudo npm uninstall，绝不自动提权。
+ */
+async function uninstallNpmPkg(pkg, prefix) {
+  if (!prefix) return true;
+  if (opts.dryRun) {
+    log(`[dry-run] npm uninstall -g ${pkg} --prefix=${prefix}`);
+    return true;
+  }
+  if (!canWriteDir(path.join(npmGlobalNodeModules(prefix))) && !canWriteDir(path.join(prefix, 'bin'))) {
+    log(`!! 无法写旧前缀 ${prefix}（多由 Homebrew 拥有），跳过自动卸载 ${pkg}`);
+    log(`   请手工执行：sudo npm uninstall -g ${pkg} --prefix=${prefix}`);
+    return false;
+  }
+  const npm = which('npm');
+  if (!npm) return false;
+  const r = await run(npm, ['uninstall', '-g', pkg, `--prefix=${prefix}`], {
+    env: baseEnv(),
+    timeoutMs: 300000,
+    capture: true,
+  });
+  return r.code === 0;
+}
+
+/**
+ * 安装后校验：PATH 上实际命中的必须是 ~/.local 里那一份。
+ * 不校验就会出现「装在 A、跑的是 B」——脚本说成功，用户是旧版。
+ */
+function verifyToolInLocal(name, oldPath) {
+  if (opts.dryRun) return;
+  const hit = which(name);
+  const want = localBinFor(name);
+  if (!hit) {
+    failures += 1;
+    log(`!! ${name} 安装后不在 PATH 上`);
+    return;
+  }
+  if (path.resolve(hit) === path.resolve(want)) return;
+  if (realpathSafe(hit) === realpathSafe(want)) return;
+
+  // 硬失败：用户要求全部装在 ~/.local，而此刻跑的是别处的副本
+  failures += 1;
+  log(`!! ${name} 未落在 ${LOCAL_PREFIX}：PATH 命中 ${hit}`);
+  if (oldPath && hit === oldPath) {
+    log(`   旧位置的副本仍在，可能是 ${LOCAL_BIN} 没排在 ${path.dirname(hit)} 之前`);
+  }
+  log(`   请把 ${LOCAL_BIN} 前置到 PATH，或删除 ${hit}`);
 }
 
 /**
  * 非 npm 安装（原生安装器、Homebrew、standalone）被 npm 版接管：
  * 把原命令路径改指向新装命令，保证 PATH 里实际执行的是新版。
  */
-async function takeoverCommand(name, oldPath) {
-  const newBin = localBinFor(name);
+async function takeoverCommand(name, oldPath, target) {
+  const newBin = target || localBinFor(name);
   if (!oldPath || path.resolve(oldPath) === path.resolve(newBin)) return;
 
   const action = `接管 ${name}: ${oldPath} -> ${newBin}`;
@@ -1116,7 +1212,7 @@ async function takeoverCommand(name, oldPath) {
 
   if (IS_WIN) {
     if (!canWriteDir(path.dirname(oldPath))) {
-      log(`!! 无法写 ${path.dirname(oldPath)}，未接管；请确保 ${LOCAL_PREFIX} 在 PATH 最前`);
+      log(`!! 无法写 ${path.dirname(oldPath)}，未接管；请确保 ${path.dirname(newBin)} 在 PATH 最前`);
       return;
     }
     // npm 的 .cmd shim 依赖自身目录定位 node_modules，必须转发而不是复制
@@ -1126,7 +1222,7 @@ async function takeoverCommand(name, oldPath) {
   }
 
   if (!canWriteDir(path.dirname(oldPath))) {
-    log(`!! 无法写 ${path.dirname(oldPath)}，未接管；请确保 ${LOCAL_BIN} 在 PATH 最前`);
+    log(`!! 无法写 ${path.dirname(oldPath)}，未接管；请确保 ${path.dirname(newBin)} 在 PATH 最前`);
     return;
   }
 
@@ -1163,6 +1259,19 @@ async function ensureNpmTool(tool) {
 
   log(`==> ${tool.name} 安装方式=${plan.mode}，prefix=${plan.prefix}`);
   if (plan.existing) log(`    现有命令: ${plan.existing} -> ${plan.real}`);
+  if (plan.mode === 'migrate') {
+    log(`    需要迁移到 ${LOCAL_PREFIX}（旧位置：${plan.oldPrefix || '非 npm 安装'}）`);
+  }
+
+  // migrate：先把旧位置的安装卸掉，避免两份并存时 PATH 仍命中旧版。
+  // 卸载失败不阻断安装——先把新版装好更重要，旧副本由 verifyToolInLocal 报告。
+  if (plan.mode === 'migrate' && plan.oldPrefix) {
+    if (await uninstallNpmPkg(tool.pkg, plan.oldPrefix)) {
+      log(`==> 已从 ${plan.oldPrefix} 卸载 ${tool.pkg}`);
+    } else {
+      log(`!! 旧位置 ${plan.oldPrefix} 未能卸载，安装后可能出现两份并存`);
+    }
+  }
 
   const install = (prefix) => withProxyRetry(
     (env) => run(
@@ -1173,16 +1282,8 @@ async function ensureNpmTool(tool) {
     `npm install -g ${tool.pkg}`,
   );
 
-  let prefix = plan.prefix;
-  let mode = plan.mode;
+  const prefix = plan.prefix;
   let result = await install(prefix);
-
-  if (result.code !== 0 && mode === 'in-place') {
-    log(`!! 全局 prefix 写入失败，回退到 ${LOCAL_PREFIX}`);
-    prefix = LOCAL_PREFIX;
-    mode = 'takeover';
-    result = await install(prefix);
-  }
 
   if (result.code !== 0) {
     failures += 1;
@@ -1201,13 +1302,17 @@ async function ensureNpmTool(tool) {
     }
   }
 
-  if (mode === 'takeover') {
+  // migrate 但旧位置不是 npm 管理的（standalone / brew / 单文件）：
+  // 没有 --prefix 可卸载，只能把旧命令路径改指向新装的 bin。
+  if (plan.mode === 'migrate' && !plan.oldPrefix) {
     await takeoverCommand(tool.name, plan.existing);
   }
 
   const after = versionOf(tool.name);
   log(`==> ${tool.name} 版本: ${before || '(未安装)'} -> ${after || '(未知)'}` +
       `（命令 ${which(tool.name) || '未找到'}）`);
+
+  verifyToolInLocal(tool.name, plan.existing);
 }
 
 // ---------------------------------------------------------------------------
@@ -1398,20 +1503,26 @@ async function ensureDsh() {
   }
 
   if (opts.dryRun) {
+    if (plan.mode === 'migrate' && plan.oldPrefix) {
+      log(`[dry-run] 将执行: npm uninstall -g ${DSH_PKG} --prefix=${plan.oldPrefix}`);
+    }
     log(`[dry-run] 将执行: npm install -g ${DSH_PKG}@${target} --prefix=${plan.prefix} --allow-scripts=${DSH_ALLOW_SCRIPTS}`);
     return;
   }
 
+  // migrate：先卸掉旧位置，避免两份并存时 PATH 仍命中旧版
+  if (plan.mode === 'migrate' && plan.oldPrefix) {
+    if (await uninstallNpmPkg(DSH_PKG, plan.oldPrefix)) {
+      log(`==> 已从 ${plan.oldPrefix} 卸载 ${DSH_PKG}`);
+    } else {
+      log(`!! 旧位置 ${plan.oldPrefix} 未能卸载，安装后可能出现两份并存`);
+    }
+  }
+
+
   let prefix = plan.prefix;
   let mode = plan.mode;
   let result = await dshInstall(target, prefix);
-
-  if (result.code !== 0 && mode === 'in-place' && !canWriteDir(path.join(prefix, 'lib', 'node_modules'))) {
-    log(`!! 全局 prefix 写入失败，回退到 ${LOCAL_PREFIX}`);
-    prefix = LOCAL_PREFIX;
-    mode = 'takeover';
-    result = await dshInstall(target, prefix);
-  }
 
   // 回滚：目标装不上就排除它再选次优版本
   if (result.code !== 0) {
@@ -1454,6 +1565,8 @@ async function ensureDsh() {
 
   const after = dshVersion();
   log(`==> dsh 版本: ${before || '(未安装)'} -> ${after || '(未知)'}（命令 ${which('dsh') || '未找到'}）`);
+
+  verifyToolInLocal('dsh', plan.existing);
   if (after && range && !satisfiesDsh(after, range)) {
     DSH_RANGE_MISMATCH = true;
     log(`!! 装上的 dsh ${after} 不在插件要求范围 ${range} 内；后续插件注册会跳过`);
@@ -1766,13 +1879,73 @@ async function ensureRuntime() {
 // multica：CLI 安装/升级 + self-host 配置 + daemon（需求 7）
 // ---------------------------------------------------------------------------
 
+// multica CLI 自带 `update` 子命令，是比官方 install.sh 更适合的升级路径：
+//   - 它用 selfexec.Resolve + EvalSymlinks 取「当前真正在跑的二进制」，在同一目录
+//     建临时文件再 rename 覆盖（server/internal/cli/update.go），全程不写
+//     /usr/local/bin，因此非 root 用户永不触发 sudo；
+//   - 原地替换，PATH 与已有安装位置都不变，不需要接管旧路径；
+//   - 自带 SHA-256 校验，brew 安装自动走 brew upgrade。
+// 唯一前提是二进制所在目录可写：当年用 sudo 装进 /usr/local/bin 的那种，会在
+// CreateTemp 处报 permission denied（实测 exit 1，非交互、不卡密码）。
+// 所以策略是：先试 `multica update`，失败再回退官方 install.sh + MULTICA_BIN_DIR。
+
+/** 老版本没有 update 子命令时不能盲试（会以 unknown command 失败并浪费一次网络）。 */
+async function multicaUpdateSupported() {
+  if (!which('multica')) return false;
+  const r = await run('multica', ['update', '--help'], {
+    env: baseEnv(),
+    timeoutMs: 30000,
+    capture: true,
+  });
+  return r.code === 0;
+}
+
+/** 原地升级。成功返回 true；失败由调用方决定是否回退安装器。 */
+async function multicaCliUpdate() {
+  const before = versionOf('multica');
+  log('==> multica CLI 原地升级: multica update');
+
+  // 不用 withProxyRetry：它把任何失败都描述成「直连失败」，而这里最常见的
+  // 失败是二进制目录不可写（当年 sudo 装进 /usr/local/bin）。
+  let result = await run('multica', ['update'], { env: baseEnv(), timeoutMs: 900000 });
+
+  if (result.code !== 0) {
+    const text = `${result.stdout || ''}\n${result.stderr || ''}`;
+    if (/permission denied/i.test(text)) {
+      log('!! multica update 无法写入自身目录（该二进制可能是 sudo 安装的），改走回退安装器');
+    } else if (proxyAvailable) {
+      log(`!! multica update 失败，改用代理 ${PROXY_HTTP} 重试一次`);
+      result = await run('multica', ['update'], { env: proxyEnv(), timeoutMs: 900000 });
+    }
+  }
+
+  const after = versionOf('multica');
+  log(`==> multica 版本: ${before || '未知'} -> ${after || '未知'}`);
+  return result.code === 0;
+}
+
 /**
  * 官方安装器。up 官方 install.sh 的 detect_os 明确拒绝 MINGW/MSYS/CYGWIN，
  * 因此 Windows 走 install.ps1（上游给出的替代方案）。
  */
 async function runMulticaInstaller() {
+  // 目录必须存在且可写，否则安装器会退到 sudo 分支（见文件顶部注释）。
+  try {
+    fs.mkdirSync(MULTICA_BIN_DIR, { recursive: true });
+  } catch {
+    // 下面统一判断可写性
+  }
+  if (!canWriteDir(MULTICA_BIN_DIR)) {
+    log(`!! multica 安装目录不可写: ${MULTICA_BIN_DIR}（请设置 MULTICA_BIN_DIR 指向可写目录）`);
+    return { code: 1, stdout: '', stderr: '' };
+  }
+  // 安装器结尾用 `command -v multica` 自检，目录不在 PATH 上会 exit 1
+  // （“installed but not found on PATH”），明明装好却记成失败。
+  ensureMulticaBinOnPath();
+
   if (IS_WIN) {
     const ps = which('powershell.exe') || which('powershell') || 'powershell.exe';
+    // install.ps1 固定写 %USERPROFILE%\.multica\bin，无覆盖变量，不需要注入。
     return withProxyRetry(
       (env) => run(
         ps,
@@ -1786,7 +1959,8 @@ async function runMulticaInstaller() {
   const bash = which('bash') || '/bin/bash';
   return withProxyRetry(
     (env) => run(bash, ['-c', `curl -fsSL ${MULTICA_INSTALL_SH} | bash`], {
-      env,
+      // 管道右侧的 bash 继承父进程环境，因此 MULTICA_BIN_DIR 会传到安装器里。
+      env: { ...env, MULTICA_BIN_DIR },
       timeoutMs: 900000,
     }),
     'multica install.sh',
@@ -1799,19 +1973,64 @@ function daemonRunning(result) {
   return result.code === 0;
 }
 
+/**
+ * 安装/接管之后核对：用户原始 PATH 上实际命中的 multica 必须是 MULTICA_BIN_DIR
+ * 里那个。旧版本常装在 /usr/local/bin（删它要 sudo），若用户 shell 的 PATH 把
+ * 该目录排在 ~/.local/bin 之前就会一直跑旧二进制：脚本看着升级成功，用户是旧版。
+ * 必须拿 ORIGINAL_PATH 判断——脚本自己会把新目录前置，事后看永远「正确」。
+ */
+function verifyMulticaResolution() {
+  // dry-run 什么都没装，此时的「命中旧版本」是必然结果，不是问题
+  if (opts.dryRun) return;
+  const want = path.join(MULTICA_BIN_DIR, IS_WIN ? 'multica.exe' : 'multica');
+  const dirs = ORIGINAL_PATH.split(path.delimiter).filter(Boolean);
+  const hit = dirs
+    .map((dir) => path.join(dir, IS_WIN ? 'multica.exe' : 'multica'))
+    .find((candidate) => isExecutableFile(candidate));
+  if (!hit) return;
+  if (realpathSafe(hit) === realpathSafe(want)) return;
+  log(`!! 用户 shell 会先命中 ${hit}（不是 ${want}）：那里仍是旧版本 multica`);
+  log(`   请把 ${MULTICA_BIN_DIR} 排在 ${path.dirname(hit)} 之前，或删除旧文件：sudo rm -f ${hit}`);
+}
+
 async function ensureMultica() {
   const existing = which('multica');
 
   if (existing) {
-    const before = versionOf('multica');
-    log('==> multica 已安装，运行官方安装器升级 CLI');
+    // 首选 CLI 自带 update：原地替换、免 root、不动 PATH。
+    if (await multicaUpdateSupported()) {
+      if (opts.dryRun) {
+        log('[dry-run] multica update（原地升级，免 root）');
+        return;
+      }
+      if (await multicaCliUpdate()) {
+        // 原地升级不改安装位置，PATH 命中的仍是同一个文件，无需核对
+        return;
+      }
+      log('!! multica update 未能完成，回退官方安装器（会装到 MULTICA_BIN_DIR）');
+    } else {
+      log('==> 当前 multica 不支持 update 子命令，直接走官方安装器');
+    }
+
+    // 回退：旧版本没有 update，或 update 因权限/网络失败。
     const upgrade = await runMulticaInstaller();
     if (upgrade.code !== 0) {
       failures += 1;
       log(`!! multica 升级失败(退出码 ${upgrade.code})，继续后续步骤`);
+      return;
     }
-    const after = versionOf('multica');
-    log(`==> multica 版本: ${before || '未知'} -> ${after || '未知'}`);
+    ensureMulticaBinOnPath();
+    // 安装器只写 MULTICA_BIN_DIR。旧版本若还在 /usr/local/bin，PATH 里可能仍
+    // 先命中旧路径，于是「升级了但版本没变」，故把旧路径改指向新二进制。
+    // 先确认新二进制真的落盘：macOS 走 Homebrew 分支时不写该目录，
+    // 此时接管会指向不存在的文件，反而把 multica 弄坏。
+    const multicaNewBin = IS_WIN
+      ? path.join(MULTICA_BIN_DIR, 'multica.exe')
+      : path.join(MULTICA_BIN_DIR, 'multica');
+    if (isExecutableFile(multicaNewBin)) {
+      await takeoverCommand('multica', existing, multicaNewBin);
+    }
+    verifyMulticaResolution();
     return;
   }
 
@@ -1822,12 +2041,14 @@ async function ensureMultica() {
     log(`!! multica 安装失败(退出码 ${install.code})`);
     return;
   }
+  ensureMulticaBinOnPath();
   // dry-run 下安装器不会真的执行，跳过「安装后命令仍不存在」的检查
   if (!opts.dryRun && !which('multica')) {
     failures += 1;
     log('!! 安装器执行完成但未找到 multica 命令，请检查 PATH');
     return;
   }
+  verifyMulticaResolution();
 
   log(`==> multica setup self-host --server-url ${MULTICA_SERVER_URL} --app-url ${MULTICA_SERVER_URL}`);
   const setup = await run(
