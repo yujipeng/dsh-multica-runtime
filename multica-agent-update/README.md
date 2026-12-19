@@ -18,7 +18,7 @@
 | reasonix | `npm install -g reasonix@latest` |
 | codex | `npm install -g @openai/codex@latest` |
 | claude | `npm install -g @anthropic-ai/claude-code@latest --allow-scripts=@anthropic-ai/claude-code` |
-| dsh | `npm install -g @deepseek-ai/dsh@<按插件范围选出的版本>`（见下节） |
+| dsh | `npm install -g @deepseek-ai/dsh@latest`（2026-12-19 起，不再按插件范围选版；见下节） |
 | multica | **npm 上没有官方包**，仍走官方 `install.sh`（GitHub Releases 二进制）；见下 |
 
 几点说明：
@@ -123,7 +123,12 @@
 > 只判断「脚本自己当前的 PATH」没有意义：脚本会把新目录前置，事后看永远正确，
 > 而用户的交互 shell 仍可能命中旧版。所以核对用的是脚本启动时记下的原 PATH。
 
-## 问题：为什么旧脚本会失败
+## 历史问题：为什么旧脚本会失败（已由「固定装 latest」取代）
+
+> 2026-12-19 起：dsh 直接装 npm 的 `latest`。下面这些「按插件范围选版」的坑
+> 仍留在解析器里（只用于插件兼容性自检），但已不再参与 dsh 升级选版。
+> 插件跟不上的时候改插件（`engines.dsh`、peers、devDependencies 与代码），
+> 而不是让脚本停在旧版本上。
 
 插件从 0.2.2 起改为「一个 build 同时支持 dsh 0.2.2 与 0.3 两条通道」，其
 `engines.dsh` 为：
@@ -150,28 +155,20 @@
 
 ## 现在怎么选版本
 
-不再硬编码 `@latest` / `@next`，也不再让 npm 去解析插件的范围：
+dsh 固定安装 **npm `latest`**（2026-12-19 起）：
 
-1. 拉一次 registry 的 packument（一次请求拿到全部版本 + 每版 `engines.node`）；
-2. 按插件 `engines.dsh` 筛（DSH 的 `includePrerelease` 语义）；
-3. 剔除本机 node 不满足 `engines.node` 的版本；
-4. 优先 `dist-tags.latest`；它被拒绝时按稳定性分层（正式 > rc > beta > alpha）取最高；
-5. 安装失败时**只往低版本回滚**——装 `0.3.0-rc.1` 失败不会「回滚」到更新的
-   `0.3.0-rc.2`（那是未经本机验证的前瞻版本）。
+1. 默认 `npm install -g @deepseek-ai/dsh@latest`，用 npmmirror registry、装到 `~/.local`；
+2. 不再按插件 `engines.dsh` 筛版本，也不再按本机 node 版本降级到 0.2；
+3. 安装失败**不再回滚到旧版本**，而是如实报失败、保持现状（由 `runtime` 段的
+   `pnpm check` / `dsh plugin add` / `--list-models` 冒烟暴露插件是否跟得上）；
+4. 两个应急开关仍在：`DSH_VERSION=0.3.0-rc.4`（钉死确切版本）、
+   `DSH_VERSION_TAG=next`（跟随其它 dist-tag；默认即 latest）；
+5. 插件若与 latest 不兼容，脚本会在 dsh 阶段只打印提示，不会提前跳过注册——
+   让 `dsh plugin add` / 冒烟给出真实结果。
 
-以 2026-12 的 registry 状态为例：
-
-| 本机情况 | 选定版本 | 原因 |
-|---|---|---|
-| node 26.13.1，新插件 | `0.3.0-rc.1` | latest 标签且满足插件范围 |
-| node 24.22.3 | `0.3.0-rc.1` | 恰好在 0.3 的 node 门槛上 |
-| node 24.22.1 | `0.2.2-rc.5` | 低于 0.3 的 node 门槛，自动降到 0.2 |
-| node 22.x | 无（报错并保持现状） | 两条通道都不满足 |
-| 旧插件 `^0.2.0-rc.1` | `0.2.2-rc.5` | 插件只认 0.2 |
-| 0.3.0-rc.1 装失败 | `0.2.2-rc.5` | 只往低版本回滚 |
-
-注册插件前，脚本会用**与 DSH 完全相同的语义**再自检一次；不一致就跳过注册并给出
-可操作提示，而不是让 `dsh plugin add` 留下半成品 profile。
+2026-12-19 本机实测：latest 为 `0.3.0-rc.4`（要求 node `^24.22.3 || >=26.13.1`），
+插件已随之把 devDependencies 升到 `0.3.0-rc.4`、插件版本号 bump 到 `0.3.0-rc.4`，
+`pnpm check` 51 项测试全部通过。
 
 ## 文件结构
 
@@ -215,7 +212,7 @@ bash agent-weekly-update.sh --dry-run
 bash agent-weekly-update.sh --only runtime
 
 # 钉死版本（应急）
-DSH_VERSION=0.2.2-rc.5 bash agent-weekly-update.sh --only dsh
+DSH_VERSION=0.3.0-rc.4 bash agent-weekly-update.sh --only dsh
 ```
 
 ### 选择要更新的 agent

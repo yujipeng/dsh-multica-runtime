@@ -482,28 +482,18 @@ MULTICA_BIN_DIR="${MULTICA_BIN_DIR:-$LOCAL_BIN}"
 ORIGINAL_PATH="$PATH"
 RUNTIME_REPO="https://github.com/yujipeng/dsh-multica-runtime"
 
-# dsh 频道与插件版本策略（2026-12 重写，旧 @latest/@next 硬编码已作废）
+# dsh 版本策略（2026-12-19 改版）
 #
-# 背景：本地插件 ~/dsh-multica-runtime 从 0.2.2 起改为「一个 build 同时支持
-# dsh 0.2.2 与 0.3 两条通道」，其 engines.dsh 为 ">=0.2.2-rc.1 <0.4.0"。
-# 这一条范围里藏着两个必须绕开的坑：
-#   1) DSH 判定插件兼容用的是 semver includePrerelease，0.3.0-rc.1 是合格的；
-#      但 npm 解析同一范围时会排除预发布版，只会命中 0.2.2-rc.x。
-#      所以「把插件 peer 范围直接交给 npm install」永远升不到 0.3。
-#   2) 不同 dsh 版本对 node 的要求不同：0.3.0-rc.1 要求 node ^24.22.3 || >=26.13.1
-#      （0.2.2-rc.5 只需 >=24.9.0）。机器 node 不够新时不能硬上 0.3。
+# 用户要求：dsh 直接装 npm 的 latest，不再按插件 engines.dsh / node 范围挑版本。
+# 插件跟不上就改插件（engines.dsh、peers、devDependencies 与代码），而不是让
+# 脚本留在旧版本上。旧的「按插件范围筛 + 失败回滚到低版本」逻辑已移除。
 #
-# 因此不再硬编码频道，而是：拉一次 registry packument → 按插件 engines.dsh 筛
-# （includePrerelease 语义）→ 剔除本机 node 不满足 engines.node 的版本 →
-# 优先 dist-tags.latest，否则按稳定性分层（正式 > rc > beta > alpha）取最高。
-# 安装或冒烟失败时自动回滚到次优版本，避免把机器留在不可用状态。
-#
-# 可用环境变量覆盖（一般不需要）：
-#   DSH_VERSION_TAG=latest|next|alpha   直接跟随某个 dist-tag
-#   DSH_VERSION=0.3.0-rc.1              钉死某个确切版本
+# 仍保留两个应急开关（一般不需要）：
+#   DSH_VERSION=0.3.0-rc.4              钉死某个确切版本
+#   DSH_VERSION_TAG=next                跟随其它 dist-tag（默认 latest）
 #   DSH_NPM_PACKAGE=@deepseek-ai/dsh    换包名（测试用）
 DSH_NPM_PACKAGE="${DSH_NPM_PACKAGE:-@deepseek-ai/dsh}"
-DSH_VERSION_TAG="${DSH_VERSION_TAG:-}"
+DSH_VERSION_TAG="${DSH_VERSION_TAG:-latest}"
 DSH_VERSION="${DSH_VERSION:-}"
 # npm 11 默认拦截 install scripts；这几个原生模块不跑脚本会缺编译产物
 DSH_ALLOW_SCRIPTS="${DSH_ALLOW_SCRIPTS:-@deepseek-ai/dsh-subprocess-local,koffi,node-pty,protobufjs}"
@@ -717,13 +707,9 @@ dir_newest() {
 }
 
 # ---------------------------------------------------------------------------
-# dsh 版本解析（semver 语义交给 tools/dsh-version-resolver.cjs）
+# 解析器（只服务插件 engines.dsh 的兼容性自检；dsh 版本不再由它挑选）
 # ---------------------------------------------------------------------------
 #
-# 脚本同时被 macOS(3.2)/Linux 使用，不假设存在 GNU coreutils 或 semver CLI，
-# 所以版本比较全部走 node 侧解析器：它优先借用 npm 自带的 semver，借不到时用
-# 内置实现（两者已对 2500+ 组真实版本/范围做过差分，结果一致）。
-
 # 解析器落点优先级：
 #   1) 显式 AWU_RESOLVER
 #   2) 脚本同目录的 tools/（仓库内运行）
@@ -774,58 +760,6 @@ plugin_dsh_range() {
     rp="$(resolver_path)" || { printf '\n'; return 0; }
     command -v node >/dev/null 2>&1 || { printf '\n'; return 0; }
     node "$rp" range "$dir/package.json" 2>/dev/null || printf '\n'
-}
-
-# 本机 node 版本（去掉 v 前缀）
-node_version() {
-    command -v node >/dev/null 2>&1 || { printf '\n'; return 0; }
-    node -p 'process.versions.node' 2>/dev/null | head -n 1
-}
-
-# 拉一次 registry packument，产出 <versions.json> <engines.json> 并回显 latest
-# 参数: <输出目录>   输出: latest 版本号（失败时为空）
-fetch_packument() {
-    local out="$1" url encoded latest
-    encoded="$(printf '%s' "$DSH_NPM_PACKAGE" | sed 's|/|%2F|')"
-    url="${NPM_REGISTRY%/}/$encoded"
-    mkdir -p "$out" 2>/dev/null || return 1
-
-    # dry-run 也真的去查：只有查到版本，--dry-run 才能回答「会装哪个版本」
-    if [ "$DRY_RUN" = 1 ]; then
-        log "[dry-run] GET $url" >&2
-    fi
-
-    # 直连优先，失败且代理可用时带代理重试一次（与其它网络步骤一致）
-    if ! curl -fsSL --max-time 120 "$url" -o "$out/packument.json" 2>/dev/null; then
-        if [ "$proxy_ok" = 1 ]; then
-            log_err "!! registry 直连失败，改用代理 $PROXY_HTTP 重试"
-            curl -fsSL --max-time 120 --proxy "$PROXY_HTTP" "$url" -o "$out/packument.json" 2>/dev/null || return 1
-        else
-            return 1
-        fi
-    fi
-
-    latest="$(node "$(resolver_path)" packument "$out/packument.json" \
-        "$out/versions.json" "$out/engines.json" 2>/dev/null)" || return 1
-    printf '%s\n' "$latest"
-}
-
-# 按「插件范围 + 本机 node + 排除列表」选一个 dsh 版本
-# 参数: <快照目录> <插件范围> <latest> <排除列表>   输出: 版本号或空
-pick_dsh_version() {
-    local out="$1" range="$2" latest="$3" skip="$4" below="${5:-}" rp nv
-    rp="$(resolver_path)" || return 0
-    [ -f "$out/versions.json" ] || return 0
-    nv="$(node_version)"
-    [ -n "$nv" ] || return 0
-    node "$rp" pick "$out/versions.json" "$out/engines.json" \
-        "$nv" "$range" "$latest" "$skip" "$below" 2>/dev/null | sed -n 's/^PICK //p'
-}
-
-# 该 dsh 版本要求的 node 范围（没有声明时为空）
-dsh_node_requirement() {
-    local out="$1" ver="$2"
-    node -p "const e=require('$out/engines.json'); (e['$ver']&&e['$ver'].node)||''" 2>/dev/null | head -n 1
 }
 
 # ---------------------------------------------------------------------------
@@ -1239,20 +1173,12 @@ ensure_npm_tool() {
 }
 
 # ---------------------------------------------------------------------------
-# dsh：按「插件范围 + 本机 node」自动选版，失败回滚
+# dsh：直接装 npm latest（2026-12-19 起）
 # ---------------------------------------------------------------------------
 #
-# 与其它 npm 工具不同，dsh 不能简单装「最新版」：必须落在插件声明的 engines.dsh
-# 范围内，否则 dsh plugin add 会直接拒装（实测报 incompatible with dsh ...）。
-# 同时还要满足该 dsh 版本自己的 engines.node，否则 npm 会 EBADENGINE 或运行时炸。
-# 历史教训：
-#   - 2026-09-23 用 @latest 装出「CLI 旧版 + 子包新版」混合树，STARTUP_FAILED；
-#   - 2026-12-14 改跟插件 peer caret 范围（^0.2.0-rc.1），插件升到双通道后，
-#     该范围在 npm 语义下永远解析不到 0.3，等于把机器永久钉在 0.2。
-#     现在改为显式枚举版本再按 DSH 语义筛选，不再把范围交给 npm。
-
-DSH_LATEST_TAG=""     # 本轮 registry 的 latest，供回滚时复用
-DSH_RANGE_MISMATCH=0  # 实际装上版本是否偏离插件范围（供 runtime 段判断）
+# 旧逻辑按插件 engines.dsh 与 node 版本挑一个「插件认」的版本，导致 latest
+# 永远装不上；现在改成直接装 latest，插件由 runtime 段随 dsh 一起适配/升级。
+# 保留 DSH_VERSION（钉死）与 DSH_VERSION_TAG（默认 latest）两个应急开关。
 
 dsh_current_version() {
     command -v dsh >/dev/null 2>&1 || { printf '\n'; return 0; }
@@ -1268,54 +1194,27 @@ dsh_install_version() {
         --allow-scripts="$DSH_ALLOW_SCRIPTS"
 }
 
-# 解析要安装的版本；输出版本号，无法判定时输出空并返回 1
+# 解析要安装的版本：DSH_VERSION 指定优先，否则取 dist-tag（默认 latest）
+# 输出：版本号或 dist-tag 本身（如 latest）。npm install 自己会解析 tag。
 resolve_dsh_target() {
-    local range="$1"
-
-    # 显式钉死版本优先（应急/回退用）
+    # 显式钉死版本优先（应急）
     if [ -n "$DSH_VERSION" ]; then
         log_err "==> dsh 版本由 DSH_VERSION 指定: $DSH_VERSION"
         printf '%s\n' "$DSH_VERSION"
         return 0
     fi
 
-    # 显式指定 dist-tag 时直接问 registry
-    if [ -n "$DSH_VERSION_TAG" ]; then
-        local tagged
-        tagged="$(npm view "$DSH_NPM_PACKAGE@$DSH_VERSION_TAG" version \
-            --registry="$NPM_REGISTRY" 2>/dev/null \
-            | grep -oE '[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?' | head -n 1)"
-        if [ -n "$tagged" ]; then
-            log_err "==> dsh 版本来自 dist-tag $DSH_VERSION_TAG: $tagged"
-            DSH_LATEST_TAG="$tagged"
-            printf '%s\n' "$tagged"
-            return 0
-        fi
-        log_err "!! 读取 dist-tag $DSH_VERSION_TAG 失败，改为自动解析"
+    # 默认 latest；问一下 registry 只为日志里能看到具体版本号
+    local tag="${DSH_VERSION_TAG:-latest}" tagged
+    tagged="$(npm view "$DSH_NPM_PACKAGE@$tag" version \
+        --registry="$NPM_REGISTRY" 2>/dev/null \
+        | grep -oE '[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?' | head -n 1)"
+    if [ -n "$tagged" ]; then
+        log_err "==> dsh 目标版本（${tag}）: ${tagged}"
+    else
+        log_err "==> dsh 目标标签: ${tag}（registry 查询失败，仍交给 npm install 解析）"
     fi
-
-    local snap="$DIST_TMP/snapshot" latest
-    latest="$(fetch_packument "$snap")"
-    if [ -z "$latest" ] || [ ! -f "$snap/versions.json" ]; then
-        log_err "!! 拉取 registry 版本列表失败，回退为装 latest"
-        printf '%s\n' "latest"
-        return 0
-    fi
-    DSH_LATEST_TAG="$latest"
-
-    local picked
-    picked="$(pick_dsh_version "$snap" "$range" "$latest" "")"
-    if [ -z "$picked" ]; then
-        log_err "!! 没有同时满足插件范围与 node 要求的 dsh 版本"
-        [ -n "$range" ] && log_err "    插件要求: engines.dsh=$range"
-        log_err "    本机 node: $(node_version)（可升级 node，或用 DSH_VERSION 指定）"
-        return 1
-    fi
-
-    local req
-    req="$(dsh_node_requirement "$snap" "$picked")"
-    log_err "==> 选定 dsh ${picked}（插件范围 ${range:-未声明}；latest=${latest}；node=$(node_version)${req:+；该版本要求 node $req}）"
-    printf '%s\n' "$picked"
+    printf '%s\n' "$tag"
 }
 
 ensure_dsh() {
@@ -1329,29 +1228,6 @@ ensure_dsh() {
         fi
         return 0
     fi
-    if ! command -v node >/dev/null 2>&1; then
-        failures=$((failures + 1))
-        log "!! 未找到 node，无法解析 dsh 版本，跳过 dsh"
-        return 0
-    fi
-    if ! resolver_path >/dev/null 2>&1; then
-        failures=$((failures + 1))
-        log "!! 未找到 tools/dsh-version-resolver.cjs，无法安全选择 dsh 版本"
-        log "    请把 tools/ 与脚本放在同一目录，或用 AWU_RESOLVER=<路径> 指定"
-        return 0
-    fi
-
-    local pdir range=""
-    pdir="$(runtime_dir 2>/dev/null || true)"
-    if [ -n "$pdir" ] && [ -f "$pdir/package.json" ]; then
-        range="$(plugin_dsh_range "$pdir" | head -n 1)"
-    fi
-    if [ -n "$range" ]; then
-        log "==> 插件 $pdir 要求 dsh: $range"
-    else
-        log "==> 未读到插件引擎范围（插件目录缺失或未声明），将跟随 latest"
-    fi
-
     decide_install_plan dsh
     local mode="$PLAN_MODE" prefix="$PLAN_PREFIX" existing="$PLAN_EXISTING" real="$PLAN_REAL"
     local old_prefix="$PLAN_OLD_PREFIX"
@@ -1365,7 +1241,7 @@ ensure_dsh() {
     [ "$mode" = migrate ] && log "    需要迁移到 ${LOCAL_PREFIX}（旧位置：${old_prefix:-非 npm 安装}）"
 
     local target
-    if ! target="$(resolve_dsh_target "$range")"; then
+    if ! target="$(resolve_dsh_target)"; then
         failures=$((failures + 1))
         log "!! 无法解析可安装的 dsh 版本，保持现有安装不动"
         return 0
@@ -1392,29 +1268,11 @@ ensure_dsh() {
     local rc=0 attempted="$target"
     dsh_install_version "$target" "$prefix" "$secs" || rc=$?
 
-    # 回滚：目标版本装不上时，排除它再选一个次优版本
+    # 不再回滚到旧版本：装不上就如实报失败，等人工处理（npm 侧缓存/网络等）
     if [ "$rc" -ne 0 ]; then
-        log "!! dsh $target 安装失败(退出码 $rc)，尝试回滚到次优版本"
-        local snap="$DIST_TMP/snapshot" fallback=""
-        if [ -f "$snap/versions.json" ]; then
-            # 回滚必须往低版本走：装 0.3.0-rc.1 失败时不能「回滚」到更新的 0.3.0-rc.2
-            fallback="$(pick_dsh_version "$snap" "$range" "$DSH_LATEST_TAG" "$attempted" "$attempted")"
-        fi
-        if [ -n "$fallback" ] && [ "$fallback" != "$attempted" ]; then
-            log "==> 回滚候选: dsh $fallback"
-            local rrc=0
-            dsh_install_version "$fallback" "$prefix" "$secs" || rrc=$?
-            if [ "$rrc" -eq 0 ]; then
-                log "==> 已回滚到 dsh $fallback"
-                attempted="$fallback"
-                rc=0
-            else
-                log "!! 回滚到 $fallback 也失败(退出码 $rrc)"
-            fi
-        else
-            log "!! 没有可回滚的候选版本"
-        fi
-        [ "$rc" -ne 0 ] && failures=$((failures + 1))
+        failures=$((failures + 1))
+        log "!! dsh $target 安装失败(退出码 $rc)；未做版本回滚，保持现状"
+        return 0
     fi
 
     # npm 偶发丢失 bin 链接：命令不在 PATH 就重装一次
@@ -1437,14 +1295,14 @@ ensure_dsh() {
 
     verify_tool_in_local dsh "$existing"
 
-    # 自检：实际装上的版本必须仍落在插件范围内，否则后面 plugin add 必被拒
-    if [ -n "$after" ] && [ -n "$range" ]; then
-        if [ "$(node "$(resolver_path)" sat "$after" "$range" 2>/dev/null)" = "yes" ]; then
-            DSH_RANGE_MISMATCH=0
-        else
-            DSH_RANGE_MISMATCH=1
-            log "!! 装上的 dsh $after 不在插件要求范围 $range 内；后续插件注册将跳过"
-        fi
+    # 仅提示：dsh 装的是 latest，插件若还停留在旧 engines.dsh 由 runtime 段报错
+    local pdir range=""
+    pdir="$(runtime_dir 2>/dev/null || true)"
+    if [ -n "$pdir" ] && [ -f "$pdir/package.json" ]; then
+        range="$(plugin_dsh_range "$pdir" | head -n 1)"
+    fi
+    if [ -n "$range" ] && [ -n "$after" ] && [ "$(node "$(resolver_path 2>/dev/null)" sat "$after" "$range" 2>/dev/null)" != "yes" ]; then
+        log "!! 提示: 已装的 dsh ${after} 超出当前插件声明范围 ${range}，runtime 段需要适配或升级插件"
     fi
 }
 
@@ -1653,19 +1511,13 @@ ensure_runtime() {
         log "==> 依赖与 dist 已就绪，跳过 install/check"
     fi
 
-    # 注册前自检：用与 DSH 相同语义判断「当前 dsh 能否加载这个插件」，
-    # 不一致就别盲目 add —— add 失败会留下半成品 profile，且报错不如这里清晰。
-    local range="" cur ok
+    # 注册：不再因为 engines.dsh 不匹配就提前跳过——dsh 已固定装 latest，
+    # 插件必须自己跟上；真不兼容时由下面的 plugin add / 冒烟如实报失败。
+    local range="" cur
     range="$(plugin_dsh_range "$dir" | head -n 1)"
     cur="$(dsh_current_version)"
-    if [ -n "$range" ] && [ -n "$cur" ]; then
-        ok="$(node "$(resolver_path)" sat "$cur" "$range" 2>/dev/null)"
-        if [ "$ok" != "yes" ]; then
-            failures=$((failures + 1))
-            log "!! 全局 dsh $cur 不在插件要求范围 $range 内，跳过注册（避免被拒装）"
-            log "    处理: 升级 dsh 频道，或回退插件版本；也可用 DSH_VERSION 钉死 dsh"
-            return 0
-        fi
+    if [ -n "$range" ] && [ -n "$cur" ] && [ "$(node "$(resolver_path)" sat "$cur" "$range" 2>/dev/null)" != "yes" ]; then
+        log "!! 警告: dsh $cur 不在插件声明范围 $range 内，仍继续注册（插件需要适配 latest）"
     fi
 
     # 插件注册前先确保 profile 的 pnpm store 与当前 pnpm 匹配
@@ -1686,7 +1538,7 @@ ensure_runtime() {
             local req
             req="$(printf '%s' "$tail_txt" | grep -oE 'requirements \{[^}]*\}' | tail -n 1)"
             log "    拒装原因: dsh $cur 与插件版本不兼容${req:+（${req}）}"
-            log "    处理: 升级插件 / 调整 dsh 频道；不建议 allow-version 绕过（可能崩溃或丢数据）"
+            log "    处理: 适配并升级插件到 latest；不建议 allow-version 绕过（可能崩溃或丢数据）"
         fi
     fi
 
@@ -1990,10 +1842,6 @@ main() {
     detect_proxy
     diagnose
 
-    # 本轮临时目录（registry 快照、plugin add 输出等），退出时清理
-    DIST_TMP="$(mktemp -d "${TMPDIR:-/tmp}/awu.XXXXXX" 2>/dev/null || printf '%s' "${TMPDIR:-/tmp}/awu.$$")"
-    mkdir -p "$DIST_TMP" 2>/dev/null || true
-
     local t
     for t in $ALL_AGENTS; do
         tool_selected "$t" || continue
@@ -2001,7 +1849,7 @@ main() {
             reasonix) ensure_npm_tool reasonix reasonix 600 ;;
             codex) ensure_npm_tool codex @openai/codex 600 ;;
             claude) ensure_npm_tool claude @anthropic-ai/claude-code 600 ;;
-            # dsh 单独走 ensure_dsh：它的版本必须匹配插件 engines.dsh，不能装「最新」
+            # dsh 单独走 ensure_dsh：直接装 latest，并带安装方式迁移与自检
             dsh) ensure_dsh ;;
         esac
     done
@@ -2011,8 +1859,6 @@ main() {
 
     # 所有 agent 更新完再统一重启一次 daemon（不再在每个阶段里各自 restart）
     restart_multica_daemon
-
-    [ -n "$DIST_TMP" ] && rm -rf "$DIST_TMP" 2>/dev/null
 
     if [ "$failures" -gt 0 ]; then
         log "==> 本轮完成，有 $failures 个步骤失败"

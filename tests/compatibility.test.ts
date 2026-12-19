@@ -63,10 +63,11 @@ describe('DSH dependency compatibility contract', () => {
   })
 
   // Cordis must span the two channels as well: 0.2.2 declares `~4.1.0` and 0.3
-  // declares `~4.2.0`, so the peer range has to admit exactly 4.1 and 4.2 and
-  // nothing wider — the typert protocol reads `ctx.root` in a way a further
-  // minor bump breaks with "cannot get property root without inject". The
-  // loader has its own 1.x version line and spans 1.1 to 1.2.
+  // declares `~4.2.0` (0.3.0-rc.4 declares `~4.2.1`), so the peer range has to
+  // admit exactly 4.1 and 4.2 and nothing wider — the typert protocol reads
+  // `ctx.root` in a way a further minor bump breaks with "cannot get property
+  // root without inject". The loader has its own 1.x version line and spans
+  // 1.1 to 1.2; 0.3.0-rc.4 declares it as a tilde (`~1.2.1`).
   it('spans both channels for Cordis and the loader without admitting more', async () => {
     const manifest = await readManifest()
 
@@ -76,7 +77,7 @@ describe('DSH dependency compatibility contract', () => {
 
     const loader = manifest.peerDependencies['@deepseek-ai/cordis-plugin-loader']
     expect(loader, 'loader peer range').toBe('>=1.1.0 <1.3.0')
-    expect(manifest.devDependencies['@deepseek-ai/cordis-plugin-loader'], 'loader dev range').toMatch(/^\^?\d+\.\d+\.\d+$/)
+    expect(manifest.devDependencies['@deepseek-ai/cordis-plugin-loader'], 'loader dev range').toMatch(/^[~^]\d+\.\d+\.\d+$/)
   })
 
   // Dependency locking is deliberately dropped: the runtime tracks the current

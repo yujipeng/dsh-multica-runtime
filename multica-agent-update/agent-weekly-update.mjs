@@ -506,14 +506,12 @@ const MULTICA_INSTALL_PS1 =
 const MULTICA_BIN_DIR = process.env.MULTICA_BIN_DIR || LOCAL_BIN;
 const RUNTIME_REPO = 'https://github.com/yujipeng/dsh-multica-runtime';
 
-// dsh 频道配置（与本目录 bash 脚本一致，可用环境变量覆盖）。
-// 为什么不硬编码 @latest / @next：插件 ~/dsh-multica-runtime 的 engines.dsh 是
-// ">=0.2.2-rc.1 <0.4.0"，DSH 判定兼容时用 includePrerelease 语义（0.3.0-rc.1 合格），
-// 而 npm 解析同一范围会排除预发布版（只命中 0.2.2-rc.x）。把范围直接交给 npm
-// 永远升不到 0.3，所以这里枚举版本后自己筛。
+// dsh 版本策略（2026-12-19 改版，与本目录 bash 脚本一致）：
+// 直接装 npm latest，不再按插件 engines.dsh / node 范围挑版本。
+// 插件跟不上就改插件（engines.dsh、peers、devDependencies 与代码）。
 const DSH_PKG = process.env.DSH_NPM_PACKAGE || '@deepseek-ai/dsh';
 const DSH_VERSION = process.env.DSH_VERSION || '';
-const DSH_VERSION_TAG = process.env.DSH_VERSION_TAG || '';
+const DSH_VERSION_TAG = process.env.DSH_VERSION_TAG || 'latest';
 const DSH_ALLOW_SCRIPTS = process.env.DSH_ALLOW_SCRIPTS ||
   '@deepseek-ai/dsh-subprocess-local,koffi,node-pty,protobufjs';
 
@@ -552,10 +550,6 @@ const ALL_AGENTS = ['reasonix', 'codex', 'claude', 'dsh'];
 const DEFAULT_AGENTS = ['dsh'];
 
 let failures = 0;
-// 本轮临时目录（registry 快照等）
-const DIST_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'awu-'));
-// dsh 实际装上的版本是否偏离插件范围（供 runtime 段判断）
-let DSH_RANGE_MISMATCH = false;
 let proxyAvailable = false;
 let npmMissingReported = false;
 
@@ -1316,12 +1310,12 @@ async function ensureNpmTool(tool) {
 }
 
 // ---------------------------------------------------------------------------
-// dsh：按「插件范围 + 本机 node」自动选版，失败回滚
+// dsh：直接装 npm latest（2026-12-19 起）
 // ---------------------------------------------------------------------------
 //
-// 与其它 npm 工具不同，dsh 不能简单装最新版：必须落在插件声明的 engines.dsh 范围
-// 内，否则 dsh plugin add 会被直接拒装（实测报 incompatible with dsh ...），同时还要
-// 满足该版本自己的 engines.node（0.3.0-rc.1 要 node ^24.22.3 || >=26.13.1）。
+// 旧逻辑按插件 engines.dsh 与 node 版本挑一个「插件认」的版本，导致 latest
+// 永远装不上；现在改成直接装 latest，插件由 runtime 段随 dsh 一起适配/升级。
+// 保留 DSH_VERSION（钉死）与 DSH_VERSION_TAG（默认 latest）两个应急开关。
 
 /** 解析器落点：显式 AWU_RESOLVER > 同目录 tools/ > 内嵌副本解出的缓存 */
 let resolverPathCache;
@@ -1380,51 +1374,6 @@ function satisfiesDsh(version, range) {
   return firstLine(r.stdout) === 'yes';
 }
 
-/** 拉 registry packument，落成 versions/engines 两个文件；返回 dist-tags.latest */
-async function fetchPackument(outDir) {
-  const encoded = DSH_PKG.replace('/', '%2F');
-  const url = `${NPM_REGISTRY.replace(/\/+$/, '')}/${encoded}`;
-  const file = path.join(outDir, 'packument.json');
-  fs.mkdirSync(outDir, { recursive: true });
-  if (opts.dryRun) log(`[dry-run] GET ${url}`);
-
-  // dry-run 也真的去查：只有查到版本，--dry-run 才能回答「会装哪个版本」。
-  // run() 在 dry-run 下会跳过命令，所以这里用同步执行。
-  const fetchOnce = async (env) => (opts.dryRun
-    ? { code: syncRun('curl', ['-fsSL', '--max-time', '120', url, '-o', file], 150000).code, stdout: '', stderr: '' }
-    : run('curl', ['-fsSL', '--max-time', '120', url, '-o', file], {
-      env, timeoutMs: 150000, capture: true,
-    }));
-  let r = await fetchOnce(baseEnv());
-  if (r.code !== 0 && proxyAvailable) {
-    log(`!! registry 直连失败，改用代理 ${PROXY_HTTP} 重试`);
-    r = await fetchOnce(proxyEnv());
-  }
-  if (r.code !== 0) return null;
-
-  const rp = resolverPath();
-  if (!rp) return null;
-  const parsed = syncRun(process.execPath, [
-    rp, 'packument', file, path.join(outDir, 'versions.json'), path.join(outDir, 'engines.json'),
-  ], 30000);
-  if (parsed.code !== 0) return null;
-  return firstLine(parsed.stdout) || null;
-}
-
-/** 选一个版本；无法判定返回 null */
-function pickDshVersion(snapDir, range, latest, skip, below) {
-  const rp = resolverPath();
-  if (!rp) return null;
-  const versionsFile = path.join(snapDir, 'versions.json');
-  if (!fs.existsSync(versionsFile)) return null;
-  const r = syncRun(process.execPath, [
-    rp, 'pick', versionsFile, path.join(snapDir, 'engines.json'),
-    process.versions.node, range || '', latest || '', skip || '', below || '',
-  ], 30000);
-  const out = firstLine(r.stdout);
-  return out.startsWith('PICK ') ? out.slice(5) : null;
-}
-
 /** 安装指定 dsh 版本 */
 function dshInstall(version, prefix) {
   return withProxyRetry(
@@ -1442,64 +1391,23 @@ async function ensureDsh() {
     ensureNpmToolUnavailableNotice();
     return;
   }
-  if (!process.versions.node) {
-    failures += 1;
-    log('!! 未找到 node，无法解析 dsh 版本，跳过 dsh');
-    return;
-  }
-  const rp = resolverPath();
-  if (!rp) {
-    failures += 1;
-    log('!! 无法准备 dsh 版本解析器（tools/dsh-version-resolver.cjs 缺失且内嵌副本写不出）');
-    return;
-  }
-
-  const runtimeDir = resolveRuntimeDir();
-  const range = pluginDshRange(runtimeDir);
   const before = dshVersion();
-  log(range
-    ? `==> 插件 ${runtimeDir} 要求 dsh: ${range}（当前 ${before || '未安装'}，node ${process.versions.node}）`
-    : `==> 未读到插件引擎范围（插件目录缺失或未声明），将跟随 latest（当前 ${before || '未安装'}）`);
 
   const plan = decideInstallPlan('dsh');
-  const snapshot = path.join(DIST_DIR, 'snapshot');
 
-  // 解析目标版本：DSH_VERSION 钉死 > dist-tag > 自动挑选
+  // 解析目标版本：DSH_VERSION 钉死 > dist-tag（默认 latest）
   let target = null;
-  let latest = '';
   if (DSH_VERSION) {
     target = DSH_VERSION;
     log(`==> dsh 版本由 DSH_VERSION 指定: ${target}`);
-  } else if (DSH_VERSION_TAG) {
+  } else {
     const r = syncRun(which('npm') || 'npm', [
       'view', `${DSH_PKG}@${DSH_VERSION_TAG}`, 'version', `--registry=${NPM_REGISTRY}`,
     ], 60000);
     const m = firstLine(r.stdout).match(/\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?/);
-    if (m) {
-      target = m[0];
-      latest = m[0];
-      log(`==> dsh 版本来自 dist-tag ${DSH_VERSION_TAG}: ${target}`);
-    } else {
-      log(`!! 读取 dist-tag ${DSH_VERSION_TAG} 失败，改为自动解析`);
-    }
-  }
-
-  if (!target) {
-    latest = (await fetchPackument(snapshot)) || '';
-    if (!latest) {
-      log('!! 拉取 registry 版本列表失败，回退为装 latest');
-      target = 'latest';
-    } else {
-      target = pickDshVersion(snapshot, range, latest, '');
-      if (!target) {
-        failures += 1;
-        log('!! 没有同时满足插件范围与 node 要求的 dsh 版本');
-        if (range) log(`    插件要求: engines.dsh=${range}`);
-        log(`    本机 node: ${process.versions.node}（可升级 node，或用 DSH_VERSION 指定）`);
-        return;
-      }
-      log(`==> 选定 dsh ${target}（插件范围 ${range || '未声明'}；latest=${latest}；node=${process.versions.node}）`);
-    }
+    if (m) log(`==> dsh 目标版本（${DSH_VERSION_TAG}）: ${m[0]}`);
+    else log(`==> dsh 目标标签: ${DSH_VERSION_TAG}（registry 查询失败，仍交给 npm install 解析）`);
+    target = DSH_VERSION_TAG;
   }
 
   if (opts.dryRun) {
@@ -1524,29 +1432,10 @@ async function ensureDsh() {
   let mode = plan.mode;
   let result = await dshInstall(target, prefix);
 
-  // 回滚：目标装不上就排除它再选次优版本
-  if (result.code !== 0) {
-    log(`!! dsh ${target} 安装失败(退出码 ${result.code})，尝试回滚到次优版本`);
-    // 回滚必须往低版本走：装 0.3.0-rc.1 失败时不能「回滚」到更新的 0.3.0-rc.2
-    const fallback = pickDshVersion(snapshot, range, latest, target, target);
-    if (fallback && fallback !== target) {
-      log(`==> 回滚候选: dsh ${fallback}`);
-      const retry = await dshInstall(fallback, prefix);
-      if (retry.code === 0) {
-        log(`==> 已回滚到 dsh ${fallback}`);
-        target = fallback;
-        result = retry;
-      } else {
-        log(`!! 回滚到 ${fallback} 也失败(退出码 ${retry.code})`);
-      }
-    } else {
-      log('!! 没有可回滚的候选版本');
-    }
-  }
-
+  // 不再回滚到旧版本：装不上就如实报失败，等人工处理（npm 侧缓存/网络等）
   if (result.code !== 0) {
     failures += 1;
-    log('!! dsh 安装失败');
+    log(`!! dsh ${target} 安装失败(退出码 ${result.code})；未做版本回滚，保持现状`);
     return;
   }
 
@@ -1567,11 +1456,12 @@ async function ensureDsh() {
   log(`==> dsh 版本: ${before || '(未安装)'} -> ${after || '(未知)'}（命令 ${which('dsh') || '未找到'}）`);
 
   verifyToolInLocal('dsh', plan.existing);
+
+  // 仅提示：dsh 装的是 latest，插件若还停留在旧 engines.dsh 由 runtime 段报错
+  const runtimeDir = resolveRuntimeDir();
+  const range = pluginDshRange(runtimeDir);
   if (after && range && !satisfiesDsh(after, range)) {
-    DSH_RANGE_MISMATCH = true;
-    log(`!! 装上的 dsh ${after} 不在插件要求范围 ${range} 内；后续插件注册会跳过`);
-  } else {
-    DSH_RANGE_MISMATCH = false;
+    log(`!! 提示: 已装的 dsh ${after} 超出当前插件声明范围 ${range}，runtime 段需要适配或升级插件`);
   }
 }
 
@@ -1817,15 +1707,12 @@ async function ensureRuntime() {
     log('==> 依赖与 dist 已就绪，跳过 install/check');
   }
 
-  // 注册前自检：用与 DSH 相同的语义判断「当前 dsh 能否加载这个插件」。
-  // 不一致就别盲目 add —— add 会留下半成品 profile，且 DSH 的报错不如这里直白。
+  // 注册：不再因为 engines.dsh 不匹配就提前跳过——dsh 已固定装 latest，
+  // 插件必须自己跟上；真不兼容时由下面的 plugin add / 冒烟如实报失败。
   const range = pluginDshRange(dir);
   const cliVer = dshVersion();
   if (range && cliVer && !satisfiesDsh(cliVer, range)) {
-    failures += 1;
-    log(`!! 全局 dsh ${cliVer} 不在插件要求范围 ${range} 内，跳过注册（避免被拒装）`);
-    log('    处理: 升级 dsh 频道，或改用匹配的插件版本；也可用 DSH_VERSION 钉死 dsh');
-    return;
+    log(`!! 警告: dsh ${cliVer} 不在插件声明范围 ${range} 内，仍继续注册（插件需要适配 latest）`);
   }
 
   // 插件注册前先确保 profile 的 pnpm store 与当前 pnpm 匹配
@@ -1840,7 +1727,7 @@ async function ensureRuntime() {
     log(`!! dsh plugin add 失败(退出码 ${add.code})`);
     if (/incompatible with dsh/i.test(`${add.stdout}\n${add.stderr}`)) {
       log(`    拒装原因: dsh ${cliVer || '未知'} 与插件不兼容（见上方 requirements）`);
-      log('    处理: 升级插件或调整 dsh 频道；不建议 allow-version 绕过（可能崩溃或丢数据）');
+      log('    处理: 适配并升级插件到 latest；不建议 allow-version 绕过（可能崩溃或丢数据）');
     }
   }
 
@@ -2159,7 +2046,7 @@ async function main() {
   for (const tool of NPM_TOOLS) {
     if (selectedTool(tool.name)) await ensureNpmTool(tool);
   }
-  // dsh 单独处理：版本必须匹配插件的 engines.dsh，不能装「最新」
+  // dsh 单独处理：直接装 latest，并带安装方式迁移与自检
   if (selectedTool('dsh')) await ensureDsh();
 
   if (selectedStage('runtime')) await ensureRuntime();
@@ -2167,12 +2054,6 @@ async function main() {
 
   // 所有 agent 更新完再统一重启一次 daemon（不再在每个阶段里各自 restart）
   await restartMulticaDaemon();
-
-  try {
-    fs.rmSync(DIST_DIR, { recursive: true, force: true });
-  } catch {
-    // 清理失败不影响结果
-  }
 
   log(`==> 本轮完成${failures > 0 ? `，有 ${failures} 个步骤失败` : '，全部成功'}`);
   return failures > 0 ? 1 : 0;

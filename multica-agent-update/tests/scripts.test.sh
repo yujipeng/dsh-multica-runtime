@@ -178,6 +178,26 @@ for f in agent-weekly-update.sh agent-weekly-update.mjs; do
     fi
 done
 
+echo "== 2026-12-19：dsh 直接装 latest =="
+# 用户要求 dsh 直接装最新版 latest，不再按插件 engines.dsh / node 版本挑旧版；
+# 插件跟不上就改插件。旧的选版函数与回滚逻辑不应再出现在脚本里。
+for pair in "agent-weekly-update.sh:bash" "agent-weekly-update.mjs:mjs"; do
+    f="${pair%%:*}"
+    label="${pair##*:}"
+    if grep -qE "DSH_VERSION_TAG.*[=:].*['\"]?latest" "$f" 2>/dev/null; then
+        ok "$label: dist-tag 默认 latest"
+    else
+        bad "$label: dist-tag 默认不是 latest"
+    fi
+    if grep -qE 'pick_dsh_version|pickDshVersion|fetch_packument|fetchPackument|dsh_node_requirement' "$f" 2>/dev/null; then
+        bad "$label: 仍保留旧的按范围选版逻辑（应已删除）"
+    else
+        ok "$label: 已删除按插件范围选版本的逻辑"
+    fi
+done
+check_has agent-weekly-update.sh 'DSH_NPM_PACKAGE@$target' 'bash: 安装命令使用目标 tag/版本'
+check_has agent-weekly-update.mjs '`${DSH_PKG}@${version}`' 'mjs: 安装命令使用目标 tag/版本'
+
 echo "== multica 升级不得依赖 root =="
 # 2026-12-15：非 root 用户跑脚本时卡在 `[sudo] password for ...`。
 # 根因是官方 install.sh 的 install_cli_binary 先试 /usr/local/bin，不可写就
