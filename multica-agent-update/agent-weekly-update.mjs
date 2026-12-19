@@ -4,6 +4,7 @@
  *
  * 覆盖：reasonix / codex / claude / dsh（npm 全局安装）
  *       dsh-multica-runtime（本地插件：安装、构建、注册、冒烟）
+ *       lark-cli（缺失即装到 ~/.local，自带 update 同步 skills，位于 multica 之前）
  *       multica（CLI 安装/升级 + 自托管配置 + daemon 状态/启停）
  *
  * 与原 bash 脚本一致的约定：
@@ -540,7 +541,7 @@ const opts = {
   dryRun: false,
   agents: null,        // Set<string> | null：要更新的 agent；null 表示用默认（dsh）
   agentsGiven: false,  // 是否显式给过 --agents/--all/--only
-  stages: new Set(),   // 附加阶段：runtime / multica
+  stages: new Set(),   // 附加阶段：runtime / lark / multica
   forceRebuild: false,
   help: false,
 };
@@ -682,12 +683,14 @@ function which(cmd) {
   return null;
 }
 
-/** 保证 ~/.local/bin（Windows 为 ~/.local）在 PATH 最前，便于命中用户目录版 */
+/**
+ * 保证 ~/.local/bin（Windows 为 ~/.local）在 PATH 最前，便于命中用户目录版。
+ * 交互 shell 里该目录常排在 PATH 靠后（在 Homebrew 之后），只判断「是否包含」
+ * 不会把它前置，于是脚本内命中的仍是旧位置那份——必须真的挪到最前。
+ */
 function ensureLocalBinOnPath() {
-  const dirs = (process.env.PATH || '').split(path.delimiter).filter(Boolean);
-  if (!dirs.includes(LOCAL_BIN)) {
-    process.env.PATH = [LOCAL_BIN, ...dirs].join(path.delimiter);
-  }
+  const dirs = (process.env.PATH || '').split(path.delimiter).filter((d) => d && path.resolve(d) !== path.resolve(LOCAL_BIN));
+  process.env.PATH = [LOCAL_BIN, ...dirs].join(path.delimiter);
 }
 
 /**
@@ -907,12 +910,13 @@ function printHelp() {
 选项:
   --agents <列表>    要更新哪些 agent，逗号分隔: reasonix,codex,claude,dsh
                      默认 dsh；all 表示全部四个。dsh 会自动带上插件重建（runtime）
-  --all              等价于 --agents all（reasonix,codex,claude,dsh + 插件 + multica CLI）
+  --all              等价于 --agents all（reasonix,codex,claude,dsh + 插件 + lark-cli + multica CLI）
   --dry-run          只打印将要执行的命令与目标前缀，不做任何修改
   --force-rebuild    强制重装 dsh-multica-runtime 依赖并重新 build
   --help, -h         显示本帮助
 
-阶段顺序: reasonix -> codex -> claude -> dsh -> runtime -> multica -> daemon restart
+阶段顺序: reasonix -> codex -> claude -> dsh -> runtime -> lark-cli -> multica -> daemon restart
+附加阶段（可与 --agents 混写）: runtime / lark / multica；--all 会全部包含
 更新完成后统一执行一次 multica daemon restart，让 daemon 重新扫描到新版本 CLI
 日志文件: ${LOG_FILE}
 
@@ -972,7 +976,7 @@ function parseArgs(argv) {
 function resolveSelection() {
   if (!opts.agentsGiven || !opts.agents || opts.agents.size === 0) {
     opts.selectedAgents = [...DEFAULT_AGENTS];
-    opts.stages = new Set(['runtime']);
+    opts.stages = new Set(['runtime', 'lark']);
     return true;
   }
 
@@ -984,8 +988,8 @@ function resolveSelection() {
   for (const tok of opts.agents) {
     if (tok === 'all' || tok === 'npm') {
       wantAll = true;
-    } else if (tok === 'runtime' || tok === 'multica') {
-      stages.add(tok);
+    } else if (tok === 'runtime' || tok === 'multica' || tok === 'lark' || tok === 'lark-cli') {
+      stages.add(tok === 'lark-cli' ? 'lark' : tok);
     } else if (ALL_AGENTS.includes(tok)) {
       wanted.add(tok);
     } else {
@@ -1001,6 +1005,7 @@ function resolveSelection() {
   if (wantAll) {
     for (const a of ALL_AGENTS) wanted.add(a);
     stages.add('runtime');
+    stages.add('lark');
     stages.add('multica');
   }
 
@@ -1012,7 +1017,7 @@ function resolveSelection() {
   return true;
 }
 
-/** 附加阶段（runtime / multica）是否选中 */
+/** 附加阶段（runtime / lark / multica）是否选中 */
 function selectedStage(stage) {
   return opts.stages.has(stage);
 }
@@ -1063,6 +1068,10 @@ async function diagnose() {
       log(`    ${tool.name}: ${realpathSafe(bin)}${ver ? ` (${ver})` : ''}`);
     }
   }
+
+  const lark = which('lark-cli');
+  const larkVer = lark ? larkCliVersion() : null;
+  log(`    lark-cli: ${lark ? `${realpathSafe(lark)}${larkVer ? ` (${larkVer})` : ''}` : '未安装'}`);
 
   const multica = which('multica');
   log(`    multica: ${multica ? `${realpathSafe(multica)}${versionOf('multica') ? ` (${versionOf('multica')})` : ''}` : '未安装'}`);
@@ -1763,6 +1772,161 @@ async function ensureRuntime() {
 }
 
 // ---------------------------------------------------------------------------
+// lark-cli（固定在 multica 之前；缺失即装 + 当前用户 ~/.local 内更新）
+// ---------------------------------------------------------------------------
+//
+// npm 包 @larksuite/cli，装到当前用户 ~/.local（无需 sudo）。
+// 更新走自带的 `lark-cli update --json`：它会安装新版 CLI 并同步 CLI 管理的
+// Skills（~/.agents/skills 等）。
+//
+// 两个必须满足的条件（2026-12-19 实测）：
+//   1. npm 11 默认拦截 install scripts，而该包 postinstall 负责下载原生二进制
+//      → npm 安装必须显式放行 --allow-scripts=@larksuite/cli；
+//   2. `lark-cli update` 内部执行 `npm install -g @larksuite/cli@<最新>`，随后用
+//      PATH 命中的 lark-cli --version 校验。npm 默认装到全局 prefix（如
+//      /opt/homebrew）不会动 ~/.local 的那份 → 必须传 npm_config_prefix=<目标>
+//      且 PATH 最先命中同一份二进制，否则报 update_error
+//      "new binary verification failed"。
+const LARK_CLI_NPM_PACKAGE = process.env.LARK_CLI_NPM_PACKAGE || '@larksuite/cli';
+
+/** 当前 lark-cli 版本号（取不到返回 null） */
+function larkCliVersion() {
+  const bin = which('lark-cli');
+  if (!bin) return null;
+  const out = syncRun(bin, ['--version'], 20000).stdout;
+  const m = out.match(/\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?/);
+  return m ? m[0] : null;
+}
+
+/** npm 安装/重装 lark-cli 到 prefix（放行 postinstall 下载原生二进制） */
+async function larkNpmInstall(prefix) {
+  const npm = which('npm');
+  if (!npm) {
+    ensureNpmToolUnavailableNotice();
+    return false;
+  }
+  const r = await withProxyRetry(
+    (env) => run(npm, [
+      'install', '-g', `${LARK_CLI_NPM_PACKAGE}@latest`,
+      `--registry=${NPM_REGISTRY}`, `--prefix=${prefix}`,
+      `--allow-scripts=${LARK_CLI_NPM_PACKAGE}`,
+    ], { env, timeoutMs: 600000 }),
+    `npm install -g ${LARK_CLI_NPM_PACKAGE}@latest`,
+  );
+  return r.code === 0;
+}
+
+/**
+ * 用自带 update 升级 CLI 并同步 managed Skills。
+ * npm_config_prefix 必须指向该二进制的 prefix，否则 npm 会装到别处、校验到旧版。
+ */
+async function larkCliSelfUpdate(prefix) {
+  return withProxyRetry(
+    (env) => run('lark-cli', ['update', '--json'], {
+      env: {
+        ...env,
+        npm_config_prefix: prefix,
+        npm_config_registry: NPM_REGISTRY,
+      },
+      timeoutMs: 900000,
+    }),
+    'lark-cli update',
+  );
+}
+
+async function ensureLark() {
+  const npm = which('npm');
+  if (!npm && !which('lark-cli')) {
+    ensureNpmToolUnavailableNotice();
+    return;
+  }
+
+  const plan = decideInstallPlan('lark-cli');
+  const before = plan.existing ? larkCliVersion() : null;
+
+  log(`==> lark-cli 安装方式=${plan.mode}，prefix=${plan.prefix}`);
+  if (plan.existing) log(`    现有命令: ${plan.existing} -> ${plan.real}（当前版本 ${before || '未知'}）`);
+  if (plan.mode === 'migrate') {
+    log(`    需要迁移到 ${LOCAL_PREFIX}（旧位置：${plan.oldPrefix || '非 npm 安装'}）`);
+  }
+
+  if (opts.dryRun) {
+    if (plan.mode !== 'local') {
+      if (plan.mode === 'migrate' && plan.oldPrefix) {
+        log(`[dry-run] 将执行: npm uninstall -g ${LARK_CLI_NPM_PACKAGE} --prefix=${plan.oldPrefix}`);
+      }
+      log(`[dry-run] 将执行: npm install -g ${LARK_CLI_NPM_PACKAGE}@latest --registry=${NPM_REGISTRY} --prefix=${plan.prefix} --allow-scripts=${LARK_CLI_NPM_PACKAGE}`);
+    }
+    log(`[dry-run] 将执行: npm_config_prefix=${plan.prefix} npm_config_registry=${NPM_REGISTRY} lark-cli update --json`);
+    return;
+  }
+
+  // 缺失或装在别处：先归位到 ~/.local（与其他 agent 一样只保留一份）
+  if (plan.mode !== 'local') {
+    if (plan.mode === 'migrate' && plan.oldPrefix) {
+      if (await uninstallNpmPkg(LARK_CLI_NPM_PACKAGE, plan.oldPrefix)) {
+        log(`==> 已从 ${plan.oldPrefix} 卸载 ${LARK_CLI_NPM_PACKAGE}`);
+      } else {
+        log(`!! 旧位置 ${plan.oldPrefix} 未能卸载，安装后可能出现两份并存`);
+      }
+    }
+    if (!(await larkNpmInstall(plan.prefix))) {
+      failures += 1;
+      log('!! lark-cli 安装失败');
+      return;
+    }
+    // 旧位置不是 npm 管理的（standalone/brew 单文件）：把旧命令路径改指向新装 bin
+    if (plan.mode === 'migrate' && !plan.oldPrefix) {
+      await takeoverCommand('lark-cli', plan.existing);
+    }
+  }
+
+  // 让 shell 内 command -v 命中 ~/.local 里的那份
+  ensureLocalBinOnPath();
+
+  if (!which('lark-cli')) {
+    failures += 1;
+    log('!! lark-cli 安装后不在 PATH 上');
+    return;
+  }
+
+  // 自带 update：升级 CLI + 同步 managed Skills
+  const probe = await run('lark-cli', ['update', '--help'], {
+    env: baseEnv(), timeoutMs: 30000, capture: true,
+  });
+  if (probe.code === 0) {
+    let upd = await larkCliSelfUpdate(plan.prefix);
+    if (upd.code !== 0) {
+      log('!! lark-cli update 失败，改用 npm 重装到 ' + plan.prefix);
+      if (await larkNpmInstall(plan.prefix)) {
+        log('==> npm 已重装 lark-cli，再试一次自带 update 同步 skills');
+        upd = await larkCliSelfUpdate(plan.prefix);
+        if (upd.code !== 0) log('!! lark-cli update 仍失败：CLI 可能是新版但 skills 未同步');
+      } else {
+        failures += 1;
+        log('!! lark-cli 重装失败');
+        return;
+      }
+    }
+  } else {
+    log('==> 当前 lark-cli 不支持 update 子命令，改用 npm 安装 latest');
+    if (await larkNpmInstall(plan.prefix)) {
+      const upd = await larkCliSelfUpdate(plan.prefix);
+      if (upd.code !== 0) log('!! lark-cli update 仍不可用，跳过 skills 同步');
+    } else {
+      failures += 1;
+      log('!! lark-cli 更新失败');
+      return;
+    }
+  }
+
+  const after = larkCliVersion();
+  log(`==> lark-cli 版本: ${before || '(未安装)'} -> ${after || '(未知)'}` +
+      `（命令 ${which('lark-cli') || '未找到'}）`);
+  verifyToolInLocal('lark-cli', plan.existing);
+}
+
+// ---------------------------------------------------------------------------
 // multica：CLI 安装/升级 + self-host 配置 + daemon（需求 7）
 // ---------------------------------------------------------------------------
 
@@ -2050,6 +2214,7 @@ async function main() {
   if (selectedTool('dsh')) await ensureDsh();
 
   if (selectedStage('runtime')) await ensureRuntime();
+  if (selectedStage('lark')) await ensureLark();
   if (selectedStage('multica')) await ensureMultica();
 
   // 所有 agent 更新完再统一重启一次 daemon（不再在每个阶段里各自 restart）
@@ -2103,6 +2268,8 @@ export {
   resolveRuntimeDir,
   restartMulticaDaemon,
   resolveSelection,
+  ensureLark,
+  larkCliVersion,
   pluginDshRange,
   run,
   runtimeState,

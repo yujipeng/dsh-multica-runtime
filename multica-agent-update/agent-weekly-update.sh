@@ -4,6 +4,7 @@
 # 覆盖：
 #   reasonix / codex / claude / dsh   npm 全局安装（默认装到 ~/.local，已装则原地）
 #   dsh-multica-runtime               目录解析、按需安装构建、注册、冒烟
+#   lark-cli                          缺失即装到 ~/.local，自带 update 同步 skills
 #   multica                           CLI 安装/升级 + self-host 配置 + daemon 状态/启停
 #
 # 约定：
@@ -536,12 +537,13 @@ usage() {
 选项:
   --agents <列表>    要更新哪些 agent，逗号分隔: reasonix,codex,claude,dsh
                      默认 dsh；all 表示全部四个。dsh 会自动带上插件重建（runtime）
-  --all              等价于 --agents all（reasonix,codex,claude,dsh + 插件 + multica CLI）
+  --all              等价于 --agents all（reasonix,codex,claude,dsh + 插件 + lark-cli + multica CLI）
   --dry-run          只打印将要执行的命令与目标前缀，不做任何修改
   --force-rebuild    强制重装 dsh-multica-runtime 依赖并重新 build
   --help, -h         显示本帮助
 
-阶段顺序: reasonix -> codex -> claude -> dsh -> runtime -> multica -> daemon restart
+阶段顺序: reasonix -> codex -> claude -> dsh -> runtime -> lark-cli -> multica -> daemon restart
+附加阶段（可与 --agents 混写）: runtime / lark / multica；--all 会全部包含
 更新完成后统一执行一次 multica daemon restart，让 daemon 重新扫描到新版本 CLI
 日志文件: $LOG_FILE
 示例:
@@ -585,9 +587,9 @@ parse_args() {
 # --agents 只描述「更新哪些 agent」，插件重建(runtime)与 multica CLI 是附加阶段：
 #   - 默认只更新 dsh；dsh 与本地插件版本强耦合，所以默认连插件重建一起做；
 #   - 选 all 时同时重建插件并升级 multica CLI（等价于旧的「全量」）；
-#   - 显式点名 multica/runtime 时也接受，便于只做其中一项。
+#   - 显式点名 multica/runtime/lark 时也接受，便于只做其中一项。
 SELECTED_AGENTS=""   # 归一化后的 agent 列表（空格分隔）
-SELECTED_STAGES=""   # runtime / multica
+SELECTED_STAGES=""   # runtime / lark / multica
 
 is_known_agent() {
     case " $ALL_AGENTS " in
@@ -601,7 +603,7 @@ resolve_selection() {
 
     if [ "$AGENTS_GIVEN" = 0 ]; then
         SELECTED_AGENTS="$DEFAULT_AGENTS"
-        SELECTED_STAGES="runtime"
+        SELECTED_STAGES="runtime lark"
         return 0
     fi
 
@@ -610,6 +612,7 @@ resolve_selection() {
         case "$tok" in
             all|npm) want_all=1 ;;
             runtime) stages="$stages runtime" ;;
+            lark|lark-cli) stages="$stages lark" ;;
             multica)  stages="$stages multica" ;;
             *)
                 if is_known_agent "$tok"; then
@@ -631,7 +634,7 @@ resolve_selection() {
 
     if [ "$want_all" = 1 ]; then
         names="$ALL_AGENTS"
-        stages="$stages runtime multica"
+        stages="$stages runtime lark multica"
     fi
 
     # 选了 dsh 就必须重建/注册插件，否则 dsh 升上去而 profile 仍指向旧 launcher
@@ -920,6 +923,14 @@ diagnose() {
             log "    $t: $(resolve_path "$bin")${ver:+ ($ver)}"
         fi
     done
+
+    bin="$(command -v lark-cli 2>/dev/null)" || bin=""
+    if [ -z "$bin" ]; then
+        log "    lark-cli: 未安装"
+    else
+        ver="$(lark_cli_version)"
+        log "    lark-cli: $(resolve_path "$bin")${ver:+ ($ver)}"
+    fi
 
     bin="$(command -v multica 2>/dev/null)" || bin=""
     if [ -z "$bin" ]; then
@@ -1565,6 +1576,148 @@ ensure_runtime() {
 }
 
 # ---------------------------------------------------------------------------
+# lark-cli（固定在 multica 之前；缺失即装 + 当前用户 ~/.local 内更新）
+# ---------------------------------------------------------------------------
+#
+# npm 包 @larksuite/cli，装到当前用户 ~/.local（无需 sudo）。
+# 更新走自带的 `lark-cli update --json`：它会安装新版 CLI 并同步 CLI 管理的
+# Skills（~/.agents/skills 等）。
+#
+# 两个必须满足的条件（2026-12-19 实测）：
+#   1. npm 11 默认拦截 install scripts，而该包 postinstall 负责下载原生二进制
+#      → npm 安装必须显式放行 --allow-scripts=@larksuite/cli；
+#   2. `lark-cli update` 内部执行 `npm install -g @larksuite/cli@<最新>`，随后用
+#      PATH 命中的 lark-cli --version 校验。npm 默认装到全局 prefix（如
+#      /opt/homebrew）不会动 ~/.local 的那份 → 必须传 npm_config_prefix=<目标>
+#      且 PATH 最先命中同一份二进制，否则报 update_error
+#      "new binary verification failed"。
+LARK_CLI_NPM_PACKAGE="${LARK_CLI_NPM_PACKAGE:-@larksuite/cli}"
+
+lark_cli_version() {
+    local bin
+    bin="$(command -v lark-cli 2>/dev/null)" || return 0
+    "$bin" --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?' | head -n 1
+}
+
+# npm 安装/重装 lark-cli 到 prefix（放行 postinstall 下载原生二进制）
+lark_npm_install() {
+    local secs="$1" prefix="$2"
+    retry_net "$secs" "npm install -g $LARK_CLI_NPM_PACKAGE@latest" \
+        npm install -g "$LARK_CLI_NPM_PACKAGE@latest" \
+        --registry="$NPM_REGISTRY" --prefix="$prefix" \
+        --allow-scripts="$LARK_CLI_NPM_PACKAGE"
+}
+
+# 用自带 update 升级 CLI 并同步 managed Skills。
+# npm_config_prefix 必须指向该二进制的 prefix，否则 npm 会装到别处、校验到旧版。
+lark_cli_self_update() {
+    local secs="$1" prefix="$2"
+    retry_net "$secs" "lark-cli update" \
+        env npm_config_prefix="$prefix" npm_config_registry="$NPM_REGISTRY" \
+        lark-cli update --json
+}
+
+ensure_lark() {
+    local secs=600
+
+    if ! command -v npm >/dev/null 2>&1; then
+        if [ "$npm_missing_reported" != 1 ]; then
+            npm_missing_reported=1
+            failures=$((failures + 1))
+            log "!! 未找到 npm：跳过 lark-cli"
+        fi
+        return 0
+    fi
+
+    decide_install_plan lark-cli
+    local mode="$PLAN_MODE" prefix="$PLAN_PREFIX" existing="$PLAN_EXISTING" real="$PLAN_REAL"
+    local old_prefix="$PLAN_OLD_PREFIX"
+    local before=""
+    [ -n "$existing" ] && before="$(lark_cli_version)"
+
+    log "==> lark-cli 安装方式=${mode}，prefix=$prefix"
+    if [ -n "$existing" ]; then
+        log "    现有命令: $existing -> ${real}（当前版本 ${before:-未知}）"
+    fi
+    [ "$mode" = migrate ] && log "    需要迁移到 ${LOCAL_PREFIX}（旧位置：${old_prefix:-非 npm 安装}）"
+
+    if [ "$DRY_RUN" = 1 ]; then
+        if [ "$mode" != local ]; then
+            [ "$mode" = migrate ] && [ -n "$old_prefix" ] && \
+                log "[dry-run] 将执行: npm uninstall -g $LARK_CLI_NPM_PACKAGE --prefix=$old_prefix"
+            log "[dry-run] 将执行: npm install -g $LARK_CLI_NPM_PACKAGE@latest --registry=$NPM_REGISTRY --prefix=$prefix --allow-scripts=$LARK_CLI_NPM_PACKAGE"
+        fi
+        log "[dry-run] 将执行: npm_config_prefix=$prefix npm_config_registry=$NPM_REGISTRY lark-cli update --json"
+        return 0
+    fi
+
+    # 缺失或装在别处：先归位到 ~/.local（与其他 agent 一样只保留一份）
+    if [ "$mode" != local ]; then
+        if [ "$mode" = migrate ] && [ -n "$old_prefix" ]; then
+            if uninstall_npm_pkg "$LARK_CLI_NPM_PACKAGE" "$old_prefix"; then
+                log "==> 已从 $old_prefix 卸载 $LARK_CLI_NPM_PACKAGE"
+            else
+                log "!! 旧位置 $old_prefix 未能卸载，安装后可能出现两份并存"
+            fi
+        fi
+        if ! lark_npm_install "$secs" "$prefix"; then
+            failures=$((failures + 1))
+            log "!! lark-cli 安装失败"
+            return 0
+        fi
+        # 旧位置不是 npm 管理的（standalone/brew 单文件）：把旧命令路径改指向新装 bin
+        if [ "$mode" = migrate ] && [ -z "$old_prefix" ]; then
+            takeover_cmd lark-cli "$existing"
+        fi
+    fi
+
+    # 让 shell 内 command -v 命中 ~/.local 里的那份
+    case ":$PATH:" in
+        "$LOCAL_BIN:"*) ;;
+        *) PATH="$LOCAL_BIN:$PATH" ;;
+    esac
+    export PATH
+
+    if ! command -v lark-cli >/dev/null 2>&1; then
+        failures=$((failures + 1))
+        log "!! lark-cli 安装后不在 PATH 上"
+        return 0
+    fi
+
+    # 自带 update：升级 CLI + 同步 managed Skills
+    if lark-cli update --help >/dev/null 2>&1; then
+        if ! lark_cli_self_update "$secs" "$prefix"; then
+            log "!! lark-cli update 失败，改用 npm 重装到 ${prefix}"
+            if lark_npm_install "$secs" "$prefix"; then
+                log "==> npm 已重装 lark-cli，再试一次自带 update 同步 skills"
+                lark_cli_self_update "$secs" "$prefix" || \
+                    log "!! lark-cli update 仍失败：CLI 可能是新版但 skills 未同步"
+            else
+                failures=$((failures + 1))
+                log "!! lark-cli 重装失败"
+                return 0
+            fi
+        fi
+    else
+        log "==> 当前 lark-cli 不支持 update 子命令，改用 npm 安装 latest"
+        if lark_npm_install "$secs" "$prefix"; then
+            lark_cli_self_update "$secs" "$prefix" || \
+                log "!! lark-cli update 仍不可用，跳过 skills 同步"
+        else
+            failures=$((failures + 1))
+            log "!! lark-cli 更新失败"
+            return 0
+        fi
+    fi
+
+    local after
+    after="$(lark_cli_version)"
+    log "==> lark-cli 版本: ${before:-(未安装)} -> ${after:-(未知)}（命令 $(command -v lark-cli 2>/dev/null || echo 未找到)）"
+
+    verify_tool_in_local lark-cli "$existing"
+}
+
+# ---------------------------------------------------------------------------
 # multica
 # ---------------------------------------------------------------------------
 
@@ -1824,10 +1977,9 @@ main() {
     fi
     log "==> 本轮更新 agents: ${SELECTED_AGENTS}${SELECTED_STAGES:+（附加阶段: ${SELECTED_STAGES}）}"
 
-    case ":$PATH:" in
-        *":$LOCAL_BIN:"*) ;;
-        *) PATH="$LOCAL_BIN:$PATH" ;;
-    esac
+    # 始终把 ~/.local/bin 放到 PATH 最前：即使它已经出现在 PATH 靠后的位置
+    # （常见于交互 shell），也要让脚本内命中并更新 ~/.local 里的那一份。
+    PATH="$LOCAL_BIN:$PATH"
     export PATH
 
     if command -v timeout >/dev/null 2>&1; then
@@ -1855,6 +2007,7 @@ main() {
     done
 
     stage_selected runtime && ensure_runtime
+    stage_selected lark && ensure_lark
     stage_selected multica && ensure_multica
 
     # 所有 agent 更新完再统一重启一次 daemon（不再在每个阶段里各自 restart）

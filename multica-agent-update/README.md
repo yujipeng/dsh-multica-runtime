@@ -19,6 +19,7 @@
 | codex | `npm install -g @openai/codex@latest` |
 | claude | `npm install -g @anthropic-ai/claude-code@latest --allow-scripts=@anthropic-ai/claude-code` |
 | dsh | `npm install -g @deepseek-ai/dsh@latest`（2026-12-19 起，不再按插件范围选版；见下节） |
+| lark-cli | `npm install -g @larksuite/cli@latest`（缺失/迁移时）+ `lark-cli update --json`（日常升级与 skills 同步）；见下 |
 | multica | **npm 上没有官方包**，仍走官方 `install.sh`（GitHub Releases 二进制）；见下 |
 
 几点说明：
@@ -170,6 +171,31 @@ dsh 固定安装 **npm `latest`**（2026-12-19 起）：
 插件已随之把 devDependencies 升到 `0.3.0-rc.4`、插件版本号 bump 到 `0.3.0-rc.4`，
 `pnpm check` 51 项测试全部通过。
 
+## lark-cli 阶段（2026-12-19 新增，固定在 multica 之前）
+
+需求：`lark-cli` 缺失时主动安装；已装时能在**当前用户**下更新；整体放在
+`multica update` 之前执行。
+
+- **阶段位置**：`… -> runtime -> lark-cli -> multica -> daemon restart`。
+  不带参数（默认 dsh + runtime）与 `--all` 都包含 lark 阶段；也可用
+  `--agents lark` / `--only lark` 只做 lark-cli，`lark-cli` 是 `lark` 的别名。
+- **当前用户安装**：装到 `~/.local`（`npm --prefix ~/.local`），与其他 agent
+  一致：不在 `~/.local` 的旧安装（如 Homebrew 的 `/opt/homebrew`）先卸载再迁移；
+  旧位置不可写时只提示手工处理，脚本内不执行 sudo。
+- **缺失即装**：`lark-cli` 不存在时直接 `npm install -g @larksuite/cli@latest
+  --prefix=~/.local --allow-scripts=@larksuite/cli`。
+  必须放行 postinstall：该包用它下载原生二进制（实测 npm 11 默认拦截）。
+- **更新方式**：优先用自带的 `lark-cli update --json`（升级 CLI + 同步 managed
+  Skills，如 `~/.agents/skills`）；它内部执行 `npm install -g @larksuite/cli@<最新>`。
+  因此必须同时满足两件事：
+  1. 传入 `npm_config_prefix=~/.local`（否则 npm 会装到全局 prefix，校验的仍是旧
+     二进制，报 `update_error: new binary verification failed`）；
+  2. PATH 最先命中 `~/.local/bin/lark-cli`（脚本内已把 `~/.local/bin` 真正前置）。
+- **失败回退**：`lark-cli update` 失败时用 `npm install -g @larksuite/cli@latest`
+  重装到 `~/.local`，再跑一次自带 update 同步 skills；旧版没有 `update` 子命令时
+  先 npm 装 latest 再试。
+- **可用环境变量**：`LARK_CLI_NPM_PACKAGE`（默认 `@larksuite/cli`）。
+
 ## 文件结构
 
 ```
@@ -199,7 +225,7 @@ bash tests/run-all.sh
 # 默认只更新 dsh（会自动重建/注册本地插件）
 bash agent-weekly-update.sh
 
-# 更新全部 agent（reasonix / codex / claude / dsh + 插件 + multica CLI）
+# 更新全部（reasonix / codex / claude / dsh + 插件 + lark-cli + multica CLI）
 bash agent-weekly-update.sh --all
 
 # 只更新指定 agent（逗号分隔）
@@ -211,6 +237,9 @@ bash agent-weekly-update.sh --dry-run
 # 只重建插件并重新注册
 bash agent-weekly-update.sh --only runtime
 
+# 只更新 lark-cli（缺失即装、更新 CLI 与 managed Skills）
+bash agent-weekly-update.sh --only lark
+
 # 钉死版本（应急）
 DSH_VERSION=0.3.0-rc.4 bash agent-weekly-update.sh --only dsh
 ```
@@ -221,8 +250,9 @@ DSH_VERSION=0.3.0-rc.4 bash agent-weekly-update.sh --only dsh
 |---|---|
 | `agent-weekly-update.sh`（不带参数） | **默认只更新 dsh**，并重建/注册 dsh-multica-runtime |
 | `--agents dsh` | 同上，显式写法 |
-| `--agents all` / `--all` | reasonix + codex + claude + dsh + 插件 + multica CLI |
+| `--agents all` / `--all` | reasonix + codex + claude + dsh + 插件 + lark-cli + multica CLI |
 | `--agents codex,claude` | 只更新这两个；不重建插件 |
+| `--agents lark` / `--only lark-cli` | 只更新 lark-cli（缺失即装） |
 | `--agents multica` | 只升级 multica CLI |
 | `--only ...` | 旧参数名，语义与 `--agents` 相同（保留兼容） |
 
@@ -230,6 +260,8 @@ DSH_VERSION=0.3.0-rc.4 bash agent-weekly-update.sh --only dsh
 
 - **选了 dsh 就自动带插件重建**：dsh 与本地插件的 `engines.dsh` 强耦合，只升 CLI
   不重建插件会留下「CLI 新、launcher 旧」的脱节状态。
+- **默认（不带参数）包含 lark 阶段**：默认 `dsh + runtime + lark`，其中 lark 在
+  runtime 之后、multica 之前执行。`--all` 额外包含 multica CLI。
 - **未知 agent 名直接报错退出**（退出码 1），不会静默跳过。
 
 ### 统一 daemon restart
@@ -243,6 +275,7 @@ daemon 继承 `http_proxy`（2026-09-23 教训）。重启后会核对 daemon �
 
 可用环境变量：`DSH_VERSION`（钉死版本）、`DSH_VERSION_TAG`（`latest`/`next`/`alpha`）、
 `DSH_MULTICA_RUNTIME`（插件目录）、`MULTICA_PROFILE`（默认 `multica`）、
+`LARK_CLI_NPM_PACKAGE`（lark-cli 的 npm 包名，默认 `@larksuite/cli`）、
 `MULTICA_BIN_DIR`（multica CLI 落点，默认 `$HOME/.local/bin`；指向可写目录即可
 完全避免 sudo）、`AWU_RESOLVER`（解析器路径）、`NPM_REGISTRY`。
 

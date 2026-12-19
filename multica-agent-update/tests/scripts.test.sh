@@ -399,5 +399,66 @@ PY
     fi
 done
 
+echo "== lark-cli 阶段：缺失即装 + 当前用户更新 + 位于 multica 之前 =="
+for pair in "agent-weekly-update.sh:bash" "agent-weekly-update.mjs:mjs"; do
+    f="${pair%%:*}"
+    label="${pair##*:}"
+    if grep -qE 'ensure_lark\(\)|async function ensureLark\(' "$f" 2>/dev/null; then
+        ok "$label: 有 lark-cli 更新函数"
+    else
+        bad "$label: 缺少 lark-cli 更新函数"
+    fi
+    # 自带 update（升级 CLI + 同步 managed Skills），不是只跑 npm install
+    if grep -qE "lark-cli.*update.*--json|'lark-cli', \['update', '--json'\]" "$f" 2>/dev/null; then
+        ok "$label: 调用 lark-cli update --json"
+    else
+        bad "$label: 未调用 lark-cli update --json"
+    fi
+    # 同一次 npm 安装必须放行 postinstall（否则原生二进制下载被 npm 11 拦掉）
+    if grep -qE 'allow-scripts.*LARK_CLI_NPM_PACKAGE|allow-scripts=\$LARK_CLI_NPM_PACKAGE' "$f" 2>/dev/null; then
+        ok "$label: 放行 @larksuite/cli 的 postinstall"
+    else
+        bad "$label: 安装 lark-cli 时未放行 postinstall"
+    fi
+    # 自带 update 内部用 npm 全局安装，必须显式指定用户前缀
+    if grep -qE 'npm_config_prefix.*prefix|npm_config_prefix: plan.prefix' "$f" 2>/dev/null; then
+        ok "$label: 更新 lark-cli 时指定 npm_config_prefix"
+    else
+        bad "$label: 更新 lark-cli 时未指定 npm_config_prefix（会装到全局 prefix 并校验失败）"
+    fi
+    # 缺失即装 / 迁移到 ~/.local：复用 decide_install_plan 与 npm_install
+    if grep -qE 'decide_install_plan lark-cli|decideInstallPlan\(.lark-cli.\)' "$f" 2>/dev/null; then
+        ok "$label: 复用安装位置规划（缺失即装 / 迁移到 ~/.local）"
+    else
+        bad "$label: 未复用安装位置规划"
+    fi
+    # 阶段顺序：lark 必须在 multica 之前被调用
+    if python3 - "$f" "$label" <<'PY'
+import re, sys
+src = open(sys.argv[1], encoding='utf-8').read()
+m = re.search(r'^(?:main\(\)\s*\{|async function main\(\))', src, re.M)
+body = src[m.end():] if m else src
+lark_pos = body.find('selectedStage(\'lark\')') if 'selectedStage(' in body else body.find('stage_selected lark')
+multi_pos = body.find('selectedStage(\'multica\')') if 'selectedStage(' in body else body.find('stage_selected multica')
+sys.exit(0 if (lark_pos >= 0 and multi_pos >= 0 and lark_pos < multi_pos) else 1)
+PY
+    then
+        ok "$label: lark-cli 阶段在 multica 之前"
+    else
+        bad "$label: lark-cli 阶段顺序不在 multica 之前"
+    fi
+    # 默认选择（不带参数）与 --all 都应包含 lark 阶段
+    if [ "$label" = bash ]; then
+        grep -qE 'SELECTED_STAGES="runtime lark"' "$f" && ok "$label: 默认包含 lark 阶段" || bad "$label: 默认未包含 lark 阶段"
+    else
+        grep -qE "new Set\(\['runtime', 'lark'\]\)" "$f" && ok "$label: 默认包含 lark 阶段" || bad "$label: 默认未包含 lark 阶段"
+    fi
+    if [ "$label" = bash ]; then
+        grep -qE 'stages="\$stages runtime lark multica"' "$f" && ok "$label: --all 包含 lark 阶段" || bad "$label: --all 未包含 lark 阶段"
+    else
+        grep -qE "stages.add\('lark'\)" "$f" && ok "$label: --all 包含 lark 阶段" || bad "$label: --all 未包含 lark 阶段"
+    fi
+done
+
 printf '\n== 结果: %d 通过, %d 失败 ==\n' "$pass" "$fail"
 [ "$fail" -eq 0 ] || exit 1
