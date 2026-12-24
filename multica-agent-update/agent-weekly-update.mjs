@@ -15,7 +15,7 @@
  *   - 代理默认不用；网络步骤直连失败且本机代理可达时，带代理重试一次
  *   - 代理只注入子进程 env，绝不写入本进程 env，避免 daemon 继承（2026-09-23 教训）
  *   - 默认只更新 dsh + runtime；--all 更新全部；--exists 只更新已安装的 agent
- *   - 所有 agent 更新完成后，统一执行一次 multica daemon restart
+ *   - 所选阶段全部通过后，统一校验并启动或重启 multica daemon
  *   - openclaw / hermes 视为 agent，但安装步骤固定在 lark-cli 之前执行
  *
  * 调度方式：
@@ -507,7 +507,9 @@ const MULTICA_INSTALL_PS1 =
 // ${MULTICA_BIN_DIR:-/usr/local/bin}：不可写而本机有 sudo 时直接 `sudo mv`，
 // 非 root 用户在 cron 或无人值守场景下会永久卡在密码提示（2026-12-15 实测）。
 // 所以这里显式指定用户可写目录，绝不让安装器走进 sudo 分支。
-const MULTICA_BIN_DIR = process.env.MULTICA_BIN_DIR || LOCAL_BIN;
+const MULTICA_BIN_DIR = IS_WIN
+  ? path.join(process.env.USERPROFILE || HOME, '.multica', 'bin')
+  : process.env.MULTICA_BIN_DIR || LOCAL_BIN;
 const RUNTIME_REPO = 'https://github.com/yujipeng/dsh-multica-runtime';
 
 // dsh 版本策略（2026-12-19 改版，与本目录 bash 脚本一致）：
@@ -551,6 +553,7 @@ const opts = {
   stages: new Set(),   // 附加阶段：runtime / openclaw / hermes / lark / multica
   forceRebuild: false,
   help: false,
+  parseError: false,   // 参数解析出错时置 true，main 直接失败退出
 };
 
 // 可被 --agents 选择的 agent（顺序即安装顺序；--exists 也按此列表探测）与默认值
@@ -558,6 +561,7 @@ const ALL_AGENTS = ['reasonix', 'codex', 'claude', 'dsh', 'openclaw', 'hermes'];
 const DEFAULT_AGENTS = ['dsh'];
 
 let failures = 0;
+let logWrites = false;
 let proxyAvailable = false;
 let npmMissingReported = false;
 
@@ -575,6 +579,7 @@ function ts() {
 function log(msg) {
   const line = `[${ts()}] ${msg}`;
   process.stdout.write(line + '\n');
+  if (!logWrites) return;
   try {
     fs.appendFileSync(LOG_FILE, line + '\n');
   } catch {
@@ -705,11 +710,10 @@ function ensureLocalBinOnPath() {
  * 紧接着的 which('multica') 会误判为「装完找不到命令」。
  */
 function ensureMulticaBinOnPath() {
-  if (IS_WIN) return;
-  const dirs = (process.env.PATH || '').split(path.delimiter).filter(Boolean);
-  if (!dirs.includes(MULTICA_BIN_DIR)) {
-    process.env.PATH = [MULTICA_BIN_DIR, ...dirs].join(path.delimiter);
-  }
+  const normalized = (dir) => IS_WIN ? path.resolve(dir).toLowerCase() : path.resolve(dir);
+  const dirs = (process.env.PATH || '').split(path.delimiter)
+    .filter((dir) => dir && normalized(dir) !== normalized(MULTICA_BIN_DIR));
+  process.env.PATH = [MULTICA_BIN_DIR, ...dirs].join(path.delimiter);
 }
 
 // ---------------------------------------------------------------------------
@@ -721,6 +725,7 @@ function winQuote(arg) {
 }
 
 function spawnArgsFor(cmd, args) {
+  if (IS_WIN && !path.isAbsolute(cmd) && !path.extname(cmd)) cmd = which(cmd) || cmd;
   if (IS_WIN && /\.(cmd|bat)$/i.test(cmd)) {
     const comspec = process.env.ComSpec || 'cmd.exe';
     const line = [winQuote(cmd), ...args.map(winQuote)].join(' ');
@@ -736,6 +741,7 @@ function killTree(child, hard = false) {
       spawnSync('taskkill', ['/pid', String(child.pid), '/T', '/F'], {
         windowsHide: true,
         stdio: 'ignore',
+        timeout: 2000,
       });
     } else {
       process.kill(-child.pid, hard ? 'SIGKILL' : 'SIGTERM');
@@ -796,6 +802,7 @@ function run(cmd, args = [], options = {}) {
       if (isErr) stderr += text;
       else stdout += text;
       if (!capture) (isErr ? process.stderr : process.stdout).write(text);
+      if (!logWrites) return;
       try {
         fs.appendFileSync(LOG_FILE, text);
       } catch {
@@ -811,8 +818,14 @@ function run(cmd, args = [], options = {}) {
       timer = setTimeout(() => {
         timedOut = true;
         killTree(child);
-        // 宽限期后再强杀一次
-        setTimeout(() => killTree(child, true), 3000).unref();
+        // 等宽限期再结束，以免先退出的首进程掩盖仍在运行的子进程。
+        setTimeout(() => {
+          killTree(child, true);
+          child.stdout.destroy();
+          child.stderr.destroy();
+          child.unref();
+          finish(-1);
+        }, 2000);
       }, timeoutMs);
     }
 
@@ -826,8 +839,8 @@ function run(cmd, args = [], options = {}) {
       resolve({ code: timedOut ? -1 : code, stdout, stderr, timedOut });
     };
 
-    child.on('error', (err) => finish(-1, err));
-    child.on('close', (code) => finish(code === null ? -1 : code));
+    child.on('error', (err) => { if (!timedOut) finish(-1, err); });
+    child.on('close', (code) => { if (!timedOut) finish(code === null ? -1 : code); });
   });
 }
 
@@ -837,6 +850,7 @@ function syncRun(cmd, args = [], timeoutMs = 15000) {
   const r = spawnSync(realCmd, realArgs, {
     encoding: 'utf8',
     timeout: timeoutMs,
+    killSignal: 'SIGKILL',
     env: baseEnv(),
     windowsHide: true,
   });
@@ -880,7 +894,7 @@ async function detectProxy() {
  *  EEXIST（旧文件占着目标路径）、EACCES、EBADENGINE 都是纯本地问题，换代理
  *  只会再等一遍、拿到同样错误，还把日志引向「网络问题」的错误方向。
  *  超时（timedOut）等同「等不到响应」，视为网络问题。 */
-const NET_ERROR_RE = /ETIMEDOUT|ECONNREFUSED|ECONNRESET|ENOTFOUND|EAI_AGAIN|EHOSTUNREACH|ENETUNREACH|ERR_SOCKET|getaddrinfo|socket hang up|connection refused|network error|network timeout|request to .* failed|certificate|TLS handshake|(^|[^0-9])(429|502|503|504)([^0-9]|$)/i;
+const NET_ERROR_RE = /ETIMEDOUT|ECONNREFUSED|ECONNRESET|ECONNABORTED|EPROTO|ENOTFOUND|EAI_AGAIN|EHOSTUNREACH|ENETUNREACH|ERR_SOCKET|ERR_SSL|getaddrinfo|socket hang up|connection refused|connection timed out|timed out|timeout was reached|operation timed out|could not resolve host|couldn.t resolve host|temporary failure in name resolution|name or service not known|no such host|failed to connect|connect to .* failed|network error|network timeout|request to .* failed|certificate|TLS handshake|SSL_ERROR|SSL_connect|LibreSSL|(^|[^0-9])(429|502|503|504)([^0-9]|$)/i;
 
 function isNetworkFailure(result) {
   if (!result) return false;
@@ -895,6 +909,8 @@ function isNetworkFailure(result) {
 async function withProxyRetry(fn, label) {
   const first = await fn(baseEnv());
   if (first.code === 0) return first;
+  // 超时后不重跑有副作用的命令：脱离进程组的第三方子进程可能仍在写入。
+  if (first.timedOut) return first;
 
   if (!isNetworkFailure(first)) {
     log(`!! ${label} 失败(退出码 ${first.code})，输出中没有网络错误特征` +
@@ -943,7 +959,7 @@ function printHelp() {
 
 阶段顺序: reasonix -> codex -> claude -> dsh -> runtime -> openclaw -> hermes -> lark-cli -> multica -> daemon restart
 附加阶段（可与 --agents 混写）: runtime / openclaw / hermes / lark / multica；--all 会全部包含
-更新完成后统一执行一次 multica daemon restart，让 daemon 重新扫描到新版本 CLI
+所选阶段全部通过后，才启动或重启 multica daemon 并检查运行状态
 日志文件: ${LOG_FILE}
 
 示例:
@@ -961,12 +977,22 @@ function printHelp() {
 
 function parseArgs(argv) {
   const setAgents = (value) => {
+    if (!value || String(value).trim() === '') {
+      log('!! 需要一个非空的 agent 列表（逗号分隔）');
+      opts.parseError = true;
+      return;
+    }
     const list = String(value || '')
       .split(',')
       .map((s) => s.trim())
       .filter(Boolean);
+    if (list.length === 0) {
+      log('!! 需要一个非空的 agent 列表（逗号分隔）');
+      opts.parseError = true;
+      return;
+    }
     opts.agentsGiven = true;
-    opts.agents = new Set(list.length > 0 ? list : ['all']);
+    opts.agents = new Set(list);
   };
 
   for (let i = 0; i < argv.length; i += 1) {
@@ -978,8 +1004,14 @@ function parseArgs(argv) {
     } else if (arg === '--help' || arg === '-h') {
       opts.help = true;
     } else if (arg === '--agents') {
-      setAgents(argv[i + 1]);
-      i += 1;
+      const next = argv[i + 1];
+      if (next === undefined || next === '' || next.startsWith('-')) {
+        log('!! --agents 需要一个非空的 agent 列表（逗号分隔）');
+        opts.parseError = true;
+      } else {
+        setAgents(next);
+        i += 1;
+      }
     } else if (arg.startsWith('--agents=')) {
       setAgents(arg.slice('--agents='.length));
     } else if (arg === '--all') {
@@ -988,13 +1020,25 @@ function parseArgs(argv) {
       opts.existsOnly = true;
     // --only 是旧参数名，保留兼容：同样可选 agent 名，另支持 runtime/multica/npm
     } else if (arg === '--only') {
-      setAgents(argv[i + 1]);
-      i += 1;
+      const next = argv[i + 1];
+      if (next === undefined || next === '' || next.startsWith('-')) {
+        log('!! --only 需要一个非空的 agent/阶段名');
+        opts.parseError = true;
+      } else {
+        setAgents(next);
+        i += 1;
+      }
     } else if (arg.startsWith('--only=')) {
       setAgents(arg.slice('--only='.length));
     } else {
       log(`!! 未知参数: ${arg}（使用 --help 查看用法）`);
+      opts.parseError = true;
     }
+  }
+  // --exists 是独立模式，与显式选择混用会让 --all 被静默忽略，必须报错
+  if (opts.existsOnly && opts.agentsGiven) {
+    log('!! --exists 不能与 --agents/--only/--all 同时使用');
+    opts.parseError = true;
   }
 }
 
@@ -1003,7 +1047,11 @@ function parseArgs(argv) {
  * 返回 false 表示给了未知名字（调用方应中止）。
  */
 function resolveSelection() {
-  // --exists：只更新本机已安装的 agent（不额外附带 runtime/lark/multica）。
+  if (opts.existsOnly && opts.agentsGiven) {
+    log('!! --exists 不能与 --agents/--only/--all 同时使用');
+    return false;
+  }
+  // --exists：只更新本机已安装的 agent，选到 dsh 就附带 runtime。
   // resolveSelection 在 ensureLocalBinOnPath 之前执行，所以显式检查 LOCAL_BIN。
   if (opts.existsOnly) {
     const found = ALL_AGENTS.filter((name) =>
@@ -1011,7 +1059,7 @@ function resolveSelection() {
     if (found.length > 0) {
       log(`==> --exists 检测到已安装的 agent: ${found.join(' ')}`);
     } else {
-      log('==> --exists 未检测到任何已安装的 agent（仅执行 multica daemon restart）');
+      log('==> --exists 未检测到任何已安装的 agent');
     }
     opts.selectedAgents = found;
     opts.stages = new Set();
@@ -1152,18 +1200,31 @@ function npmGlobalNodeModules(prefix) {
   return IS_WIN ? path.join(prefix, 'node_modules') : path.join(prefix, 'lib', 'node_modules');
 }
 
-function isNpmManaged(real, prefix) {
-  if (!real || !prefix) return false;
-  // 两侧都要规范化再比：real 来自 realpathSafe（已解析软链，macOS 上
-  // /tmp -> /private/tmp），而 prefix 来自 $HOME 未经解析。只比字符串时
-  // 形式不同就会误判——实测把「已装在 ~/.local」当成 migrate 去卸载自己。
-  return isInside(real, npmGlobalNodeModules(prefix)) ||
-    isInside(real, realpathSafe(npmGlobalNodeModules(prefix)));
+function sameBinPath(a, b) {
+  const canonical = (p) => path.join(realpathSafe(path.resolve(path.dirname(p))), path.basename(p));
+  return path.relative(canonical(a), canonical(b)) === '';
+}
+
+function isNpmManaged(bin, prefix, pkg) {
+  if (!bin || !prefix) return false;
+  const pkgDir = path.join(npmGlobalNodeModules(prefix), pkg || '');
+  if (isInside(realpathSafe(bin), realpathSafe(pkgDir))) return true;
+  if (!IS_WIN || path.relative(realpathSafe(path.dirname(bin)), realpathSafe(prefix)) !== '') return false;
+
+  // Windows 的 npm bin 是 shim 而不是指向 node_modules 的软链。
+  try {
+    if (!fs.lstatSync(bin).isFile()) return false;
+    const shim = fs.readFileSync(bin, 'utf8').replace(/\\/g, '/').toLowerCase();
+    const modulePath = pkg ? `${pkg.toLowerCase()}/` : '';
+    return ['%dp0%/', '%~dp0/', '$basedir/'].some((root) => shim.includes(`${root}node_modules/${modulePath}`));
+  } catch {
+    return false;
+  }
 }
 
 /** 默认安装前缀下，该工具的可执行文件落点 */
 function localBinFor(name) {
-  return IS_WIN ? path.join(LOCAL_PREFIX, `${name}.cmd`) : path.join(LOCAL_BIN, name);
+  return path.resolve(LOCAL_BIN, IS_WIN ? `${name}.cmd` : name);
 }
 
 /**
@@ -1182,28 +1243,28 @@ function npmPrefixOfPath(real) {
  * 决定安装方式（2026-12-15 用户要求：一律装到 ~/.local）：
  *   fresh   未安装          -> 直接装到 ~/.local
  *   local   已在 ~/.local   -> 原地升级（唯一允许 in-place 的情形）
- *   migrate 装在别处        -> 先卸载旧位置，再装到 ~/.local
+ *   migrate 装在别处        -> 先安装并校验 ~/.local，再处理旧位置
  *
  * 为什么不跟着原 prefix 原地升级：多份并存时「哪份在跑」由 PATH 决定。实测机器
  * 上 /opt/homebrew/bin 排在 ~/.local/bin 之前，装进 ~/.local 的新版根本不会被
  * command -v 命中——日志显示升级成功，用户跑的还是旧二进制。
  */
-function decideInstallPlan(name) {
+function decideInstallPlan(name, pkg) {
   const existing = which(name);
   const real = existing ? realpathSafe(existing) : null;
-  const globalPrefix = getNpmGlobalPrefix();
+  const globalPrefix = opts.dryRun ? null : getNpmGlobalPrefix();
   if (!existing) {
     return { mode: 'fresh', prefix: LOCAL_PREFIX, existing: null, real: null, globalPrefix, oldPrefix: null };
   }
 
   // 已经在 ~/.local 里：原地升级，不动位置
-  if (isNpmManaged(real, LOCAL_PREFIX)) {
+  if (isNpmManaged(existing, LOCAL_PREFIX, pkg)) {
     return { mode: 'local', prefix: LOCAL_PREFIX, existing, real, globalPrefix, oldPrefix: null };
   }
 
   // 装在别的 npm prefix（Homebrew / 自定义前缀）：记下来，稍后卸载
-  let oldPrefix = npmPrefixOfPath(real);
-  if (!oldPrefix && isNpmManaged(real, globalPrefix)) oldPrefix = globalPrefix;
+  const oldPrefix = [npmPrefixOfPath(real), globalPrefix, IS_WIN ? path.dirname(existing) : null]
+    .find((prefix) => isNpmManaged(existing, prefix, pkg)) || null;
 
   return { mode: 'migrate', prefix: LOCAL_PREFIX, existing, real, globalPrefix, oldPrefix };
 }
@@ -1219,7 +1280,8 @@ async function uninstallNpmPkg(pkg, prefix) {
     log(`[dry-run] npm uninstall -g ${pkg} --prefix=${prefix}`);
     return true;
   }
-  if (!canWriteDir(path.join(npmGlobalNodeModules(prefix))) && !canWriteDir(path.join(prefix, 'bin'))) {
+  const binDir = IS_WIN ? prefix : path.join(prefix, 'bin');
+  if (!canWriteDir(npmGlobalNodeModules(prefix)) && !canWriteDir(binDir)) {
     log(`!! 无法写旧前缀 ${prefix}（多由 Homebrew 拥有），跳过自动卸载 ${pkg}`);
     log(`   请手工执行：sudo npm uninstall -g ${pkg} --prefix=${prefix}`);
     return false;
@@ -1282,22 +1344,43 @@ function allCmdCopies(name) {
  * 忽略，所以按硬失败记账，并给出逐条可粘贴的清理命令。
  * 不在 PATH 上的残留检测不到，但也影响不到「谁在跑」，可以不管。
  */
-function warnShadowCopies(name, pkg) {
+function warnShadowCopies(name) {
   if (opts.dryRun) return;
   const want = realpathSafe(localBinFor(name));
   const shadows = allCmdCopies(name).filter((p) => p !== want);
-  if (shadows.length === 0) return;
+  // 判定只看用户 shell 实际会命中哪份：ORIGINAL_PATH 上排在前面的才算真遮蔽，
+  // 排在 ~/.local 后面的副本用户根本不会跑到，只提示不判失败（避免误报）。
+  const hit = userPathHit(name);
+  if (!hit) {
+    log(`!! ${name}: 进入脚本时的 PATH 没有此命令，请核对调用环境是否包含 ${LOCAL_BIN}`);
+    return;
+  }
+  if (realpathSafe(hit) === want) {
+    if (shadows.length === 0) return;
+    log(`==> ${name}: 原始 PATH 先命中 ${hit}（~/.local 那份），其余副本不影响执行`);
+    for (const p of shadows) log(`     (${p})`);
+    return;
+  }
 
   failures += 1;
-  log(`!! ${name} 在 PATH 上还有别的副本，实际跑哪份由 PATH 顺序决定：`);
+  log(`!! ${name}: 原始 PATH 先命中 ${hit}，而升级后的命令在 ${localBinFor(name)}`);
+  log('   请调整 PATH 优先级，或确认归属后通过原安装器处理旧副本：');
   for (const p of shadows) log(`     ${p}`);
-  log('   逐条清理（无权限的自己加管理员前缀）：');
-  const marker = `${path.sep}lib${path.sep}node_modules${path.sep}`;
-  for (const p of shadows) {
-    log(`     rm -f ${p}`);
-    const idx = p.indexOf(marker);
-    if (idx > 0 && pkg) log(`     rm -rf ${path.join(p.slice(0, idx), 'lib', 'node_modules', pkg)}`);
+}
+
+/**
+ * 用户 shell 实际会命中的命令路径：按进入脚本时的 ORIGINAL_PATH 顺序，
+ * 取第一个可执行文件（不含脚本自己前置的 $LOCAL_BIN）。
+ */
+function userPathHit(name) {
+  const exts = binExtensions();
+  for (const dir of ORIGINAL_PATH.split(path.delimiter).filter(Boolean)) {
+    for (const ext of exts) {
+      const candidate = path.join(dir, name + ext);
+      if (isExecutableFile(candidate)) return candidate;
+    }
   }
+  return null;
 }
 
 /**
@@ -1339,33 +1422,36 @@ async function takeoverCommand(name, oldPath, target) {
     return;
   }
 
-  if (IS_WIN) {
-    if (!canWriteDir(path.dirname(oldPath))) {
-      log(`!! 无法写 ${path.dirname(oldPath)}，未接管；请确保 ${path.dirname(newBin)} 在 PATH 最前`);
-      return;
-    }
-    // npm 的 .cmd shim 依赖自身目录定位 node_modules，必须转发而不是复制
-    fs.writeFileSync(oldPath, `@ECHO OFF\r\nCALL "${newBin}" %*\r\n`, 'utf8');
-    log(`==> ${action}`);
+  if (!isExecutableFile(newBin)) {
+    log(`!! 新命令不可执行，保留 ${oldPath}`);
     return;
   }
-
-  if (!canWriteDir(path.dirname(oldPath))) {
-    log(`!! 无法写 ${path.dirname(oldPath)}，未接管；请确保 ${path.dirname(newBin)} 在 PATH 最前`);
+  // 先创建替身再覆盖旧路径；Windows 原生 .exe 不能换成 .cmd 内容。
+  if (IS_WIN && !/\.(cmd|bat)$/i.test(oldPath)) {
+    log(`!! 未接管 ${oldPath}：不能用批处理 shim 替换此命令，请调整 PATH`);
     return;
   }
-
+  let dir;
   try {
     const st = fs.lstatSync(oldPath);
-    if (st.isDirectory()) {
-      log(`!! ${oldPath} 是目录，跳过接管`);
-      return;
+    if (!st.isFile() && !st.isSymbolicLink()) throw new Error('旧命令不是普通文件或符号链接');
+    dir = fs.mkdtempSync(path.join(path.dirname(oldPath), '.weekly-update-'));
+    const replacement = path.join(dir, 'replacement');
+    if (IS_WIN) fs.writeFileSync(replacement, `@ECHO OFF\r\n"${newBin.replaceAll('%', '%%')}" %*\r\n`, 'utf8');
+    else fs.symlinkSync(newBin, replacement);
+    try {
+      fs.renameSync(replacement, oldPath);
+    } catch (err) {
+      fs.unlinkSync(replacement);
+      throw err;
     }
-    fs.unlinkSync(oldPath);
-    fs.symlinkSync(newBin, oldPath);
     log(`==> ${action}`);
   } catch (err) {
     log(`!! 接管失败 ${oldPath}: ${err.message}`);
+  } finally {
+    if (dir) {
+      try { fs.rmdirSync(dir); } catch { /* 保留无法清理的临时目录 */ }
+    }
   }
 }
 
@@ -1377,107 +1463,112 @@ function ensureNpmToolUnavailableNotice() {
 }
 
 /**
- * 安装前把「与目标落点同路径」的旧命令挪开。
- *
- * claude 曾被官方原生安装器装成 ~/.local/bin/claude -> ~/.local/share/claude/versions/x，
- * 这种旧安装不是 npm 管理的（oldPrefix 为空），但旧命令路径恰好就是 npm 要写的目标
- * 路径，npm 会以 EEXIST 拒绝覆盖，形成「装不上 -> takeoverCommand 永不执行」的死锁。
- * 所以安装前先挪开；安装失败再还原，避免把用户的命令弄丢。
+ * 备份目标落点上的非 npm 命令（包括 PATH 看不到的残留/断链），避免 npm EEXIST。
+ * 备份在目标同目录下；以 rename 保留原文件类型，不跟随符号链接。
  */
-let stashedBin = null;
-let stashedBackup = null;
+function stashConflictingBin(target, pkg, prefix, backups) {
+  let stat;
+  try {
+    stat = fs.lstatSync(target);
+  } catch (err) {
+    if (err.code === 'ENOENT') return;
+    throw err;
+  }
+  if (isNpmManaged(target, prefix, pkg)) return;
+  if (!stat.isFile() && !stat.isSymbolicLink()) {
+    throw new Error(`目标 ${target} 不是普通文件或符号链接，未移动`);
+  }
+  if (opts.dryRun) {
+    log(`[dry-run] 将先备份与目标同路径的旧命令: ${target}`);
+    return;
+  }
+  const dir = fs.mkdtempSync(`${target}.bak.`);
+  const backup = path.join(dir, 'original');
+  const entry = { target, dir, backup, moved: false };
+  backups.push(entry);
+  fs.renameSync(target, backup);
+  entry.moved = true;
+  log(`==> 已把旧命令挪开（避免 npm EEXIST）: ${target} -> ${backup}`);
+}
 
-function stashConflictingBin(name, existing) {
-  stashedBin = null;
-  stashedBackup = null;
-  if (!existing) return;
+function finishBinBackup({ target, dir, backup, moved }, success) {
+  try {
+    if (moved && success) {
+      fs.unlinkSync(backup);
+    } else if (moved) {
+      // rename 覆盖 npm 留下的文件/链接。若落点变成目录，移入备份目录而不递归删除。
+      const partial = path.join(dir, 'partial');
+      try {
+        if (fs.lstatSync(target).isDirectory()) fs.renameSync(target, partial);
+      } catch (err) {
+        if (err.code !== 'ENOENT') throw err;
+      }
+      fs.renameSync(backup, target);
+      log(`==> 安装未通过校验，已还原旧命令: ${target}`);
+      if (fs.existsSync(partial)) {
+        log(`   未递归清理 npm 留下的目录: ${partial}`);
+        return;
+      }
+    }
+    fs.rmdirSync(dir);
+  } catch (err) {
+    log(`!! 无法${success ? '清理备份' : '还原旧命令'} ${target}: ${err.message}（备份位置 ${backup}）`);
+  }
+}
+
+/** 校验绝对路径；PATH 上的旧命令不能替代安装目标。 */
+function installedNpmVersion(target, oldReal = null) {
+  const real = realpathSafe(target);
+  if (!isExecutableFile(target) || (oldReal && path.relative(oldReal, real) === '')) return null;
+  const result = syncRun(target, ['--version'], 20000);
+  return result.code === 0 ? firstLine(result.stdout || result.stderr) || null : null;
+}
+
+/** 安装并验证成功前，旧前缀和外部命令路径均不动。 */
+async function installNpmTool(name, pkg, plan, install, { retryMissing = false } = {}) {
   const target = localBinFor(name);
-  const edir = realpathSafe(path.dirname(existing));
-  const tdir = realpathSafe(path.dirname(target));
-  if (edir !== tdir || path.basename(existing) !== path.basename(target)) return;
-  const stamp = new Date().toISOString().replace(/[-:T.Z]/g, '').slice(0, 14);
-  const backup = `${target}.bak.${stamp}`;
-  if (opts.dryRun) {
-    log(`[dry-run] 将先挪开与目标同路径的旧命令: ${target} -> ${backup}`);
-    return;
-  }
+  const backups = [];
+  let validated = false;
   try {
-    fs.renameSync(target, backup);
-    stashedBin = target;
-    stashedBackup = backup;
-    log(`==> 已把旧命令挪开（避免 npm EEXIST）: ${target} -> ${backup}`);
-  } catch (err) {
-    log(`!! 无法挪开 ${target}（${err.message}），npm 安装可能因 EEXIST 失败`);
-  }
-}
+    for (const bin of IS_WIN ? [target, path.join(plan.prefix, name), path.join(plan.prefix, `${name}.ps1`)] : [target]) {
+      stashConflictingBin(bin, pkg, plan.prefix, backups);
+    }
+    let result = await install(plan.prefix);
+    if (retryMissing && !opts.dryRun && result.code === 0 && !isExecutableFile(target)) {
+      log(`!! ${target} 在安装后不可执行，自动重装一次`);
+      result = await install(plan.prefix);
+    }
+    if (result.code !== 0) {
+      throw new Error(`npm 安装退出码 ${result.code}`);
+    }
 
-function restoreStashedBin() {
-  if (!stashedBackup) return;
-  const backup = stashedBackup;
-  const target = stashedBin;
-  stashedBin = null;
-  stashedBackup = null;
-  let backupExists = true;
-  try {
-    fs.lstatSync(backup);
-  } catch {
-    backupExists = false;
-  }
-  if (!backupExists) return;
-  let targetExists = true;
-  try {
-    fs.lstatSync(target);
-  } catch {
-    targetExists = false;
-  }
-  if (targetExists) return;
-  try {
-    fs.renameSync(backup, target);
-    log(`==> 安装失败，已还原旧命令: ${target}`);
+    const externalOld = plan.mode === 'migrate' && !sameBinPath(plan.existing, target);
+    if (opts.dryRun) {
+      log(`[dry-run] 将校验绝对路径: ${cmdLine(target, ['--version'])}`);
+    } else if (isNpmManaged(target, plan.oldPrefix, pkg) || !installedNpmVersion(target, externalOld ? plan.real : null)) {
+      throw new Error(`目标命令 ${target} 未通过 --version 校验`);
+    }
+    validated = true;
   } catch (err) {
-    log(`!! 还原旧命令失败 ${target}: ${err.message}`);
+    failures += 1;
+    log(`!! ${name} 安装失败: ${err.message}`);
+    return false;
+  } finally {
+    for (const backup of backups.reverse()) finishBinBackup(backup, validated);
   }
-}
 
-function dropStashedBin() {
-  if (!stashedBackup) return;
-  try {
-    fs.unlinkSync(stashedBackup);
-  } catch {
-    // 备份文件已不存在，忽略
+  if (plan.mode === 'migrate') {
+    if (plan.oldPrefix) {
+      if (await uninstallNpmPkg(pkg, plan.oldPrefix)) {
+        if (!opts.dryRun) log(`==> 已从 ${plan.oldPrefix} 卸载 ${pkg}`);
+      } else {
+        log(`!! 旧位置 ${plan.oldPrefix} 未能卸载，安装后可能出现两份并存`);
+      }
+    } else if (!sameBinPath(plan.existing, target)) {
+      await takeoverCommand(name, plan.existing, target);
+    }
   }
-  stashedBin = null;
-  stashedBackup = null;
-}
-
-/**
- * npm 装好后清理旧的独立安装，避免下一轮又被判成 migrate：
- *   claude: ~/.local/share/claude/versions（原生安装器的版本目录）
- *   codex : ~/.codex/packages/standalone/releases
- * 只在「当前命令已不在旧目录里」时才清理，避免把正在用的二进制删掉。
- */
-function cleanupLegacyInstall(name) {
-  const dirs = {
-    claude: path.join(HOME, '.local', 'share', 'claude', 'versions'),
-    codex: path.join(HOME, '.codex', 'packages', 'standalone', 'releases'),
-  };
-  const dir = dirs[name];
-  if (!dir || !fs.existsSync(dir)) return;
-  const cur = realpathSafe(which(name) || '');
-  if (cur.startsWith(dir + path.sep)) {
-    log(`    当前 ${name} 仍来自旧目录 ${dir}，跳过清理`);
-    return;
-  }
-  if (opts.dryRun) {
-    log(`[dry-run] 清理旧独立安装目录: ${dir}`);
-    return;
-  }
-  try {
-    fs.rmSync(dir, { recursive: true, force: true });
-    log(`==> 已清理旧独立安装目录: ${dir}`);
-  } catch (err) {
-    log(`!! 无法清理旧独立安装目录 ${dir}: ${err.message}`);
-  }
+  return true;
 }
 
 async function ensureNpmTool(tool) {
@@ -1487,23 +1578,13 @@ async function ensureNpmTool(tool) {
     return;
   }
 
-  const plan = decideInstallPlan(tool.name);
+  const plan = decideInstallPlan(tool.name, tool.pkg);
   const before = plan.existing ? versionOf(tool.name) : null;
 
   log(`==> ${tool.name} 安装方式=${plan.mode}，prefix=${plan.prefix}`);
   if (plan.existing) log(`    现有命令: ${plan.existing} -> ${plan.real}`);
   if (plan.mode === 'migrate') {
     log(`    需要迁移到 ${LOCAL_PREFIX}（旧位置：${plan.oldPrefix || '非 npm 安装'}）`);
-  }
-
-  // migrate：先把旧位置的安装卸掉，避免两份并存时 PATH 仍命中旧版。
-  // 卸载失败不阻断安装——先把新版装好更重要，旧副本由 verifyToolInLocal 报告。
-  if (plan.mode === 'migrate' && plan.oldPrefix) {
-    if (await uninstallNpmPkg(tool.pkg, plan.oldPrefix)) {
-      log(`==> 已从 ${plan.oldPrefix} 卸载 ${tool.pkg}`);
-    } else {
-      log(`!! 旧位置 ${plan.oldPrefix} 未能卸载，安装后可能出现两份并存`);
-    }
   }
 
   const install = (prefix) => withProxyRetry(
@@ -1518,52 +1599,14 @@ async function ensureNpmTool(tool) {
     `npm install -g ${tool.pkg}`,
   );
 
-  // 非 npm 管理的旧安装恰好占着目标 bin 路径（例如 claude 的原生安装软链）：
-  // npm 会以 EEXIST 拒绝覆盖，而 takeover 只在安装成功后执行 -> 死锁。
-  // 所以先在安装前把旧命令挪开；装不上再还原。
-  if (plan.mode === 'migrate' && !plan.oldPrefix) {
-    stashConflictingBin(tool.name, plan.existing);
-  }
-
-  const prefix = plan.prefix;
-  let result = await install(prefix);
-
-  if (result.code !== 0) {
-    restoreStashedBin();
-    failures += 1;
-    log(`!! ${tool.name} 安装失败(退出码 ${result.code})`);
-    return;
-  }
-
-  // npm 偶发丢失 bin 链接：命令不在 PATH 就重装一次
-  if (!which(tool.name)) {
-    log(`!! ${tool.name} 命令在安装后丢失，自动重装一次`);
-    result = await install(prefix);
-    if (result.code !== 0 || !which(tool.name)) {
-      restoreStashedBin();
-      failures += 1;
-      log(`!! ${tool.name} 重装失败`);
-      return;
-    }
-  }
-
-  dropStashedBin();
-
-  // migrate 但旧位置不是 npm 管理的（standalone / brew / 单文件）：
-  // 没有 --prefix 可卸载，只能把旧命令路径改指向新装的 bin。
-  if (plan.mode === 'migrate' && !plan.oldPrefix) {
-    await takeoverCommand(tool.name, plan.existing);
-  }
+  if (!(await installNpmTool(tool.name, tool.pkg, plan, install, { retryMissing: true }))) return;
 
   const after = versionOf(tool.name);
   log(`==> ${tool.name} 版本: ${before || '(未安装)'} -> ${after || '(未知)'}` +
       `（命令 ${which(tool.name) || '未找到'}）`);
 
   verifyToolInLocal(tool.name, plan.existing);
-  warnShadowCopies(tool.name, tool.pkg);
-
-  // 装成功后清理旧的独立安装目录，否则下一轮仍被判成 migrate 并再次踩坑
-  cleanupLegacyInstall(tool.name);
+  warnShadowCopies(tool.name);
 }
 
 // ---------------------------------------------------------------------------
@@ -1633,8 +1676,10 @@ function satisfiesDsh(version, range) {
 
 /** 安装指定 dsh 版本 */
 function dshInstall(version, prefix) {
+  const npm = which('npm');
+  if (!npm) throw new Error('未找到 npm');
   return withProxyRetry(
-    (env) => run('npm', [
+    (env) => run(npm, [
       'install', '-g', `${DSH_PKG}@${version}`,
       `--registry=${NPM_REGISTRY}`, `--prefix=${prefix}`,
       `--allow-scripts=${DSH_ALLOW_SCRIPTS}`,
@@ -1650,7 +1695,7 @@ async function ensureDsh() {
   }
   const before = dshVersion();
 
-  const plan = decideInstallPlan('dsh');
+  const plan = decideInstallPlan('dsh', DSH_PKG);
 
   // 解析目标版本：DSH_VERSION 钉死 > dist-tag（默认 latest）
   let target = null;
@@ -1667,53 +1712,13 @@ async function ensureDsh() {
     target = DSH_VERSION_TAG;
   }
 
-  if (opts.dryRun) {
-    if (plan.mode === 'migrate' && plan.oldPrefix) {
-      log(`[dry-run] 将执行: npm uninstall -g ${DSH_PKG} --prefix=${plan.oldPrefix}`);
-    }
-    log(`[dry-run] 将执行: npm install -g ${DSH_PKG}@${target} --prefix=${plan.prefix} --allow-scripts=${DSH_ALLOW_SCRIPTS}`);
-    return;
-  }
-
-  // migrate：先卸掉旧位置，避免两份并存时 PATH 仍命中旧版
-  if (plan.mode === 'migrate' && plan.oldPrefix) {
-    if (await uninstallNpmPkg(DSH_PKG, plan.oldPrefix)) {
-      log(`==> 已从 ${plan.oldPrefix} 卸载 ${DSH_PKG}`);
-    } else {
-      log(`!! 旧位置 ${plan.oldPrefix} 未能卸载，安装后可能出现两份并存`);
-    }
-  }
-
-
-  let prefix = plan.prefix;
-  let mode = plan.mode;
-  let result = await dshInstall(target, prefix);
-
-  // 不再回滚到旧版本：装不上就如实报失败，等人工处理（npm 侧缓存/网络等）
-  if (result.code !== 0) {
-    failures += 1;
-    log(`!! dsh ${target} 安装失败(退出码 ${result.code})；未做版本回滚，保持现状`);
-    return;
-  }
-
-  // npm 偶发丢失 bin 链接
-  if (!which('dsh')) {
-    log('!! dsh 命令在安装后丢失，自动重装一次');
-    const retry = await dshInstall(target, prefix);
-    if (retry.code !== 0 || !which('dsh')) {
-      failures += 1;
-      log('!! dsh 重装失败');
-      return;
-    }
-  }
-
-  if (mode === 'takeover') await takeoverCommand('dsh', plan.existing);
+  if (!(await installNpmTool('dsh', DSH_PKG, plan, (prefix) => dshInstall(target, prefix), { retryMissing: true })) || opts.dryRun) return;
 
   const after = dshVersion();
   log(`==> dsh 版本: ${before || '(未安装)'} -> ${after || '(未知)'}（命令 ${which('dsh') || '未找到'}）`);
 
   verifyToolInLocal('dsh', plan.existing);
-  warnShadowCopies('dsh', DSH_PKG);
+  warnShadowCopies('dsh');
 
   // 仅提示：dsh 装的是 latest，插件若还停留在旧 engines.dsh 由 runtime 段报错
   const runtimeDir = resolveRuntimeDir();
@@ -1799,8 +1804,8 @@ function resolveRuntimeDir() {
   try {
     const pkg = JSON.parse(fs.readFileSync(pkgFile, 'utf8'));
     const dep = pkg && pkg.dependencies && pkg.dependencies['@multica-ai/dsh-runtime'];
-    if (typeof dep === 'string' && dep.startsWith('link:')) {
-      return path.resolve(expandHome(dep.slice('link:'.length)));
+    if (typeof dep === 'string' && dep.startsWith('link:') && dep.length > 5) {
+      return path.resolve(path.dirname(pkgFile), expandHome(dep.slice('link:'.length)));
     }
   } catch {
     // profile 不存在或 JSON 无效时走缺省
@@ -1836,13 +1841,13 @@ function maxMtime(dir, depth = 0) {
 
 /** 需求 6.1 的「是否已经安装」判定：依赖与 build 产物都在才算装好 */
 function runtimeState(dir) {
-  const hasDeps = fs.existsSync(path.join(dir, 'node_modules'));
-  const distDir = path.join(dir, 'dist');
-  const hasDist = dirHasEntries(distDir);
-  let stale = false;
-  if (hasDist) {
-    stale = maxMtime(path.join(dir, 'src')) > maxMtime(distDir);
-  }
+  const readStat = (file) => fs.statSync(path.join(dir, file), { throwIfNoEntry: false });
+  const hasDeps = Boolean(readStat('node_modules')?.isDirectory());
+  const artifacts = ['dist/index.js', 'dist/index.d.ts'].map(readStat);
+  const hasDist = artifacts.every((st) => st?.isFile() && st.size > 0);
+  const inputs = ['package.json', 'pnpm-lock.yaml', 'pnpm-workspace.yaml', '.npmrc', 'tsconfig.json', 'tsconfig.build.json', 'cordis.patch.yml'];
+  const stale = hasDist && Math.max(maxMtime(path.join(dir, 'src')), ...inputs.map((file) => readStat(file)?.mtimeMs || 0)) >
+    Math.min(...artifacts.map((st) => st.mtimeMs));
   return { hasDeps, hasDist, stale };
 }
 
@@ -1854,10 +1859,10 @@ async function ensurePnpm() {
     return false;
   }
   log(`==> 未找到 pnpm，使用 npm 安装到 ${LOCAL_PREFIX}`);
-  const r = await run(
-    npm,
-    ['install', '-g', 'pnpm', `--registry=${NPM_REGISTRY}`, `--prefix=${LOCAL_PREFIX}`],
-    { timeoutMs: 600000 },
+  const r = await withProxyRetry(
+    (env) => run(npm, ['install', '-g', 'pnpm', `--registry=${NPM_REGISTRY}`, `--prefix=${LOCAL_PREFIX}`],
+      { env, timeoutMs: 600000 }),
+    'npm install -g pnpm',
   );
   if (r.code !== 0 || !which('pnpm')) {
     log(`!! pnpm 安装失败(退出码 ${r.code})`);
@@ -1879,45 +1884,36 @@ function pnpmIsCorepackShim() {
   return realpathSafe(bin).includes(`${path.sep}corepack${path.sep}`);
 }
 
-async function ensurePnpmReady() {
-  if (!which('pnpm')) return;
-  if (opts.dryRun) {
-    log('[dry-run] 将预热 pnpm（corepack shim 会静默下载）');
-    return;
-  }
-  const corepackEnv = {
+function corepackEnv(extra = {}) {
+  return {
     ...baseEnv(),
     COREPACK_ENABLE_DOWNLOAD_PROMPT: '0',
     COREPACK_NPM_REGISTRY: NPM_REGISTRY,
+    ...extra,
   };
-  if (pnpmIsCorepackShim()) {
-    log(`==> pnpm 由 corepack 托管，先预热一次（走 ${NPM_REGISTRY}，避免静默下载）`);
-    const r = await run('pnpm', ['--version'], { env: corepackEnv, timeoutMs: 180000 });
-    if (r.code === 0) {
-      log('==> pnpm 预热完成');
-    } else {
-      failures += 1;
-      log('!! pnpm 预热失败（corepack 下载失败或超时），后续 pnpm 步骤可能失败');
-    }
-    return;
-  }
-  const r = await run('pnpm', ['--version'], { env: corepackEnv, timeoutMs: 60000 });
-  if (r.code !== 0) log('!! pnpm --version 失败');
+}
+
+async function ensurePnpmReady(cwd) {
+  const pnpm = which('pnpm');
+  if (!pnpm) return false;
+  const shim = pnpmIsCorepackShim();
+  if (shim) log(`==> pnpm 由 corepack 托管，先预热一次（走 ${NPM_REGISTRY}）`);
+  const r = await run(pnpm, ['--version'], { cwd, env: corepackEnv(), timeoutMs: shim ? 180000 : 60000 });
+  if (r.code !== 0) log('!! pnpm 预热失败');
+  return r.code === 0;
 }
 
 /** 读 pnpm store 路径：带超时并固定 corepack 的下载源。 */
-async function capturePnpmStore() {
+async function capturePnpmStore(cwd) {
   if (opts.dryRun) return '';
-  const r = await run('pnpm', ['store', 'path'], {
-    env: {
-      ...baseEnv(),
-      COREPACK_ENABLE_DOWNLOAD_PROMPT: '0',
-      COREPACK_NPM_REGISTRY: NPM_REGISTRY,
-    },
+  const r = await run(which('pnpm'), ['store', 'path'], {
+    env: corepackEnv(),
+    cwd,
     timeoutMs: 120000,
     capture: true,
   });
-  return firstLine(`${r.stdout}\n${r.stderr}`);
+  const store = r.stdout.trim();
+  return r.code === 0 && !/[\r\n]/.test(store) && path.isAbsolute(store) ? store : '';
 }
 
 /** profile 目录（dsh 注册插件时操作的地方） */
@@ -1949,47 +1945,47 @@ async function ensureProfileStore() {
   const dir = profileDir();
   const pkgFile = path.join(dir, 'package.json');
   const modulesFile = path.join(dir, 'node_modules', '.modules.yaml');
-  if (!fs.existsSync(pkgFile) || !fs.existsSync(modulesFile)) return;
+  if (!fs.existsSync(pkgFile) || !fs.existsSync(modulesFile)) return true;
 
   const pnpm = which('pnpm');
-  if (!pnpm) return;
+  if (!pnpm) return true;
 
   const meta = readModulesMeta(modulesFile);
-  if (!meta || !meta.storeDir) return;
-
-  // 依赖已就绪时不会走 install 分支，但这里仍要读 store 路径——若 pnpm 是
-  // corepack shim 且未预热，这一步就是那个静默下载点，所以先确保就绪。
-  await ensurePnpmReady();
+  if (!meta || !meta.storeDir) return true;
 
   // 必须带超时：corepack shim 首次调用会静默下载，这里曾卡过 6 分 34 秒
-  const current = firstLine(await capturePnpmStore());
-  if (!current) return;
+  const current = await capturePnpmStore(dir);
+  if (!current) {
+    log('!! 无法可靠判定 profile 的 pnpm store，跳过自动重建');
+    return true;
+  }
 
-  const oldStore = path.resolve(expandHome(meta.storeDir));
-  const newStore = path.resolve(expandHome(current));
+  const oldStore = realpathSafe(path.resolve(dir, expandHome(meta.storeDir)));
+  const newStore = realpathSafe(path.resolve(current));
   if (oldStore === newStore) {
     log(`==> profile pnpm store 一致: ${newStore}`);
-    return;
+    return true;
   }
 
   log(`!! profile 的 pnpm store 不一致: 已用=${oldStore}（${meta.packageManager || '未知'}），当前=${newStore}`);
   log(`==> 重建 profile 依赖链接: cd ${dir} && CI=true pnpm install --no-lockfile`);
   if (opts.dryRun) {
     log(`[dry-run] 将执行: cd ${dir} && CI=true pnpm install --no-lockfile`);
-    return;
+    return true;
   }
 
-  const result = await run('pnpm', ['install', '--no-lockfile'], {
+  const result = await run(pnpm, ['install', '--no-lockfile'], {
     cwd: dir,
     timeoutMs: 600000,
-    env: { ...baseEnv(), CI: 'true' },
+    env: corepackEnv({ CI: 'true' }),
   });
   if (result.code !== 0) {
-    failures += 1;
-    log('!! profile 依赖重建失败，dsh plugin add 可能失败');
+    log('!! profile 依赖重建失败，跳过本轮 dsh plugin add');
+    return false;
   } else {
     log('==> profile 依赖链接已重建');
   }
+  return true;
 }
 
 async function ensureRuntime() {
@@ -2022,7 +2018,7 @@ async function ensureRuntime() {
 
   const state = runtimeState(dir);
   log(`    状态: node_modules=${state.hasDeps ? '有' : '无'}，dist=${state.hasDist ? '有' : '无'}` +
-      `${state.stale ? '（src 比 dist 新）' : ''}`);
+      `${state.stale ? '（源码或构建配置有更新）' : ''}`);
   const needInstall = !state.hasDeps || !state.hasDist || state.stale || opts.forceRebuild;
 
   if (needInstall) {
@@ -2031,15 +2027,19 @@ async function ensureRuntime() {
       return;
     }
     // corepack shim 首次调用会静默下载（无日志、无超时），先预热一次
-    await ensurePnpmReady();
+    if (!(await ensurePnpmReady(dir))) {
+      failures += 1;
+      return;
+    }
+    const pnpm = which('pnpm');
     // pnpm 10+ 会拦住依赖的构建脚本，不放行会让 install 直接失败
     ensureRuntimeBuildAllowlist(dir);
     log('==> pnpm install --no-lockfile');
-    const install = await run('pnpm', ['install', '--no-lockfile'], {
+    const install = await run(pnpm, ['install', '--no-lockfile'], {
       cwd: dir,
       timeoutMs: 900000,
       // cron/无 TTY 环境下 pnpm 需要重建 modules 时会交互式确认，CI=true 关闭该确认
-      env: { ...baseEnv(), CI: 'true' },
+      env: corepackEnv({ CI: 'true' }),
     });
     if (install.code !== 0) {
       failures += 1;
@@ -2047,10 +2047,15 @@ async function ensureRuntime() {
       return;
     }
     log('==> pnpm check（typecheck + test + build）');
-    const check = await run('pnpm', ['check'], { cwd: dir, timeoutMs: 900000 });
+    const check = await run(pnpm, ['check'], { cwd: dir, timeoutMs: 900000, env: corepackEnv() });
     if (check.code !== 0) {
       failures += 1;
       log(`!! pnpm check 失败(退出码 ${check.code})`);
+      return;
+    }
+    if (!runtimeState(dir).hasDist) {
+      failures += 1;
+      log('!! pnpm check 后仍缺少 runtime 入口产物，跳过注册');
       return;
     }
   } else {
@@ -2066,7 +2071,10 @@ async function ensureRuntime() {
   }
 
   // 插件注册前先确保 profile 的 pnpm store 与当前 pnpm 匹配
-  await ensureProfileStore();
+  if (!(await ensureProfileStore())) {
+    failures += 1;
+    return;
+  }
 
   // 传 link: 前缀而不是裸路径：profile 的 package.json 里记录的是
   // "link:/path"，pnpm 把裸绝对路径当成「另一个来源」，每次都 WARN
@@ -2076,6 +2084,7 @@ async function ensureRuntime() {
   log(`==> dsh plugin --profile ${MULTICA_PROFILE} add ${pluginSpec}`);
   const add = await run('dsh', ['plugin', '--profile', MULTICA_PROFILE, 'add', pluginSpec], {
     timeoutMs: 300000,
+    env: corepackEnv(),
   });
   if (add.code !== 0) {
     failures += 1;
@@ -2084,6 +2093,7 @@ async function ensureRuntime() {
       log(`    拒装原因: dsh ${cliVer || '未知'} 与插件不兼容（见上方 requirements）`);
       log('    处理: 适配并升级插件到 latest；不建议 allow-version 绕过（可能崩溃或丢数据）');
     }
+    return;
   }
 
   // 冒烟：--list-models 会走完整 loader，能捕获 --probe 漏掉的加载失败
@@ -2145,11 +2155,8 @@ function openclawVersion() {
 /** npm 安装/重装 openclaw 到 prefix（放行 postinstall） */
 async function openclawNpmInstall(prefix) {
   const npm = which('npm');
-  if (!npm) {
-    ensureNpmToolUnavailableNotice();
-    return false;
-  }
-  const r = await withProxyRetry(
+  if (!npm) throw new Error('未找到 npm');
+  return withProxyRetry(
     (env) => run(npm, [
       'install', '-g', `${OPENCLAW_NPM_PACKAGE}@latest`,
       `--registry=${NPM_REGISTRY}`, `--prefix=${prefix}`,
@@ -2157,13 +2164,12 @@ async function openclawNpmInstall(prefix) {
     ], { env, timeoutMs: 1200000 }),
     `npm install -g ${OPENCLAW_NPM_PACKAGE}@latest`,
   );
-  return r.code === 0;
 }
 
 /** 用自带 update 升级（检测安装类型、校验并重启 gateway）。 */
 async function openclawSelfUpdate(prefix) {
   return withProxyRetry(
-    (env) => run('openclaw', ['update', '--yes', '--json'], {
+    (env) => run(localBinFor('openclaw'), ['update', '--yes', '--json'], {
       env: {
         ...env,
         npm_config_prefix: prefix,
@@ -2182,7 +2188,7 @@ async function ensureOpenclaw() {
     return;
   }
 
-  const plan = decideInstallPlan('openclaw');
+  const plan = decideInstallPlan('openclaw', OPENCLAW_NPM_PACKAGE);
   const before = plan.existing ? openclawVersion() : null;
 
   log(`==> openclaw 安装方式=${plan.mode}，prefix=${plan.prefix}`);
@@ -2191,71 +2197,53 @@ async function ensureOpenclaw() {
     log(`    需要迁移到 ${LOCAL_PREFIX}（旧位置：${plan.oldPrefix || '非 npm 安装'}）`);
   }
 
-  if (opts.dryRun) {
-    if (plan.mode !== 'local') {
-      if (plan.mode === 'migrate' && plan.oldPrefix) {
-        log(`[dry-run] 将执行: npm uninstall -g ${OPENCLAW_NPM_PACKAGE} --prefix=${plan.oldPrefix}`);
-      }
-      log(`[dry-run] 将执行: npm install -g ${OPENCLAW_NPM_PACKAGE}@latest --registry=${NPM_REGISTRY} --prefix=${plan.prefix} --allow-scripts=${OPENCLAW_NPM_PACKAGE}`);
-    }
-    log(`[dry-run] 将执行: npm_config_prefix=${plan.prefix} npm_config_registry=${NPM_REGISTRY} openclaw update --yes --json`);
-    return;
-  }
-
   // 缺失或装在别处：先归位到 ~/.local（与其他 agent 一样只保留一份）
-  if (plan.mode !== 'local') {
-    if (plan.mode === 'migrate' && plan.oldPrefix) {
-      if (await uninstallNpmPkg(OPENCLAW_NPM_PACKAGE, plan.oldPrefix)) {
-        log(`==> 已从 ${plan.oldPrefix} 卸载 ${OPENCLAW_NPM_PACKAGE}`);
-      } else {
-        log(`!! 旧位置 ${plan.oldPrefix} 未能卸载，安装后可能出现两份并存`);
-      }
-    }
-    if (!(await openclawNpmInstall(plan.prefix))) {
-      failures += 1;
-      log('!! openclaw 安装失败');
-      return;
-    }
-    // 旧位置不是 npm 管理的（standalone/brew 单文件）：把旧命令路径改指向新装 bin
-    if (plan.mode === 'migrate' && !plan.oldPrefix) {
-      await takeoverCommand('openclaw', plan.existing);
-    }
+  if (plan.mode !== 'local' && !(await installNpmTool('openclaw', OPENCLAW_NPM_PACKAGE, plan, openclawNpmInstall))) return;
+  if (opts.dryRun) {
+    await openclawSelfUpdate(plan.prefix);
+    return;
   }
 
   // 让 shell 内 command -v 命中 ~/.local 里的那份
   ensureLocalBinOnPath();
 
-  if (!which('openclaw')) {
+  const bin = localBinFor('openclaw');
+  if (!isExecutableFile(bin)) {
     failures += 1;
-    log('!! openclaw 安装后不在 PATH 上');
+    log(`!! openclaw 安装后目标命令不可执行: ${bin}`);
     return;
   }
 
   // 自带 update：升级 CLI（并完成插件/gateway 收尾）
-  const probe = await run('openclaw', ['update', '--help'], {
+  const reinstall = () => installNpmTool('openclaw', OPENCLAW_NPM_PACKAGE, { ...plan, mode: 'local' }, openclawNpmInstall);
+  const probe = await run(bin, ['update', '--help'], {
     env: baseEnv(), timeoutMs: 30000, capture: true,
   });
   if (probe.code === 0) {
     let upd = await openclawSelfUpdate(plan.prefix);
     if (upd.code !== 0) {
       log(`!! openclaw update 失败，改用 npm 重装到 ${plan.prefix}`);
-      if (await openclawNpmInstall(plan.prefix)) {
+      if (await reinstall()) {
         log('==> npm 已重装 openclaw，再试一次自带 update');
         upd = await openclawSelfUpdate(plan.prefix);
-        if (upd.code !== 0) log('!! openclaw update 仍失败：CLI 可能是新版但后置检查未完成');
+        if (upd.code !== 0) {
+          failures += 1;
+          log('!! openclaw update 仍失败：CLI 可能是新版但后置检查未完成');
+        }
       } else {
-        failures += 1;
         log('!! openclaw 重装失败');
         return;
       }
     }
   } else {
     log('==> 当前 openclaw 不支持 update 子命令，改用 npm 安装 latest');
-    if (await openclawNpmInstall(plan.prefix)) {
+    if (await reinstall()) {
       const upd = await openclawSelfUpdate(plan.prefix);
-      if (upd.code !== 0) log('!! openclaw update 仍不可用，跳过 CLI 自带升级');
+      if (upd.code !== 0) {
+        failures += 1;
+        log('!! openclaw update 仍不可用，跳过 CLI 自带升级');
+      }
     } else {
-      failures += 1;
       log('!! openclaw 更新失败');
       return;
     }
@@ -2265,6 +2253,7 @@ async function ensureOpenclaw() {
   log(`==> openclaw 版本: ${before || '(未安装)'} -> ${after || '(未知)'}` +
       `（命令 ${which('openclaw') || '未找到'}）`);
   verifyToolInLocal('openclaw', plan.existing);
+  warnShadowCopies('openclaw');
 }
 
 // ---------------------------------------------------------------------------
@@ -2302,14 +2291,16 @@ async function hermesRunInstaller() {
     return withProxyRetry(
       (env) => run(ps, [
         '-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command',
-        `irm ${HERMES_INSTALL_PS1_URL} | iex`,
-      ], { env: { ...env, HERMES_HOME }, timeoutMs: 1800000 }),
+        'irm -Uri $env:AWU_HERMES_INSTALL_URL | iex',
+      ], { env: { ...env, HERMES_HOME, AWU_HERMES_INSTALL_URL: HERMES_INSTALL_PS1_URL }, timeoutMs: 1800000 }),
       'hermes install.ps1',
     );
   }
   const bash = which('bash') || '/bin/bash';
   return withProxyRetry(
-    (env) => run(bash, ['-c', `curl -fsSL ${HERMES_INSTALL_URL} | bash -s -- --non-interactive`], {
+    // 必须开 pipefail：否则 curl 失败时管道右侧 bash 读到空脚本仍退出 0，
+    // 会把「下载失败」误记成安装成功。
+    (env) => run(bash, ['-c', 'set -o pipefail; curl -fsSL -- "$1" | bash -s -- --non-interactive', 'bash', HERMES_INSTALL_URL], {
       env: { ...env, HERMES_HOME },
       timeoutMs: 1800000,
     }),
@@ -2436,11 +2427,8 @@ function larkCliVersion() {
 /** npm 安装/重装 lark-cli 到 prefix（放行 postinstall 下载原生二进制） */
 async function larkNpmInstall(prefix) {
   const npm = which('npm');
-  if (!npm) {
-    ensureNpmToolUnavailableNotice();
-    return false;
-  }
-  const r = await withProxyRetry(
+  if (!npm) throw new Error('未找到 npm');
+  return withProxyRetry(
     (env) => run(npm, [
       'install', '-g', `${LARK_CLI_NPM_PACKAGE}@latest`,
       `--registry=${NPM_REGISTRY}`, `--prefix=${prefix}`,
@@ -2448,7 +2436,6 @@ async function larkNpmInstall(prefix) {
     ], { env, timeoutMs: 600000 }),
     `npm install -g ${LARK_CLI_NPM_PACKAGE}@latest`,
   );
-  return r.code === 0;
 }
 
 /**
@@ -2457,7 +2444,7 @@ async function larkNpmInstall(prefix) {
  */
 async function larkCliSelfUpdate(prefix) {
   return withProxyRetry(
-    (env) => run('lark-cli', ['update', '--json'], {
+    (env) => run(localBinFor('lark-cli'), ['update', '--json'], {
       env: {
         ...env,
         npm_config_prefix: prefix,
@@ -2476,7 +2463,7 @@ async function ensureLark() {
     return;
   }
 
-  const plan = decideInstallPlan('lark-cli');
+  const plan = decideInstallPlan('lark-cli', LARK_CLI_NPM_PACKAGE);
   const before = plan.existing ? larkCliVersion() : null;
 
   log(`==> lark-cli 安装方式=${plan.mode}，prefix=${plan.prefix}`);
@@ -2485,71 +2472,53 @@ async function ensureLark() {
     log(`    需要迁移到 ${LOCAL_PREFIX}（旧位置：${plan.oldPrefix || '非 npm 安装'}）`);
   }
 
-  if (opts.dryRun) {
-    if (plan.mode !== 'local') {
-      if (plan.mode === 'migrate' && plan.oldPrefix) {
-        log(`[dry-run] 将执行: npm uninstall -g ${LARK_CLI_NPM_PACKAGE} --prefix=${plan.oldPrefix}`);
-      }
-      log(`[dry-run] 将执行: npm install -g ${LARK_CLI_NPM_PACKAGE}@latest --registry=${NPM_REGISTRY} --prefix=${plan.prefix} --allow-scripts=${LARK_CLI_NPM_PACKAGE}`);
-    }
-    log(`[dry-run] 将执行: npm_config_prefix=${plan.prefix} npm_config_registry=${NPM_REGISTRY} lark-cli update --json`);
-    return;
-  }
-
   // 缺失或装在别处：先归位到 ~/.local（与其他 agent 一样只保留一份）
-  if (plan.mode !== 'local') {
-    if (plan.mode === 'migrate' && plan.oldPrefix) {
-      if (await uninstallNpmPkg(LARK_CLI_NPM_PACKAGE, plan.oldPrefix)) {
-        log(`==> 已从 ${plan.oldPrefix} 卸载 ${LARK_CLI_NPM_PACKAGE}`);
-      } else {
-        log(`!! 旧位置 ${plan.oldPrefix} 未能卸载，安装后可能出现两份并存`);
-      }
-    }
-    if (!(await larkNpmInstall(plan.prefix))) {
-      failures += 1;
-      log('!! lark-cli 安装失败');
-      return;
-    }
-    // 旧位置不是 npm 管理的（standalone/brew 单文件）：把旧命令路径改指向新装 bin
-    if (plan.mode === 'migrate' && !plan.oldPrefix) {
-      await takeoverCommand('lark-cli', plan.existing);
-    }
+  if (plan.mode !== 'local' && !(await installNpmTool('lark-cli', LARK_CLI_NPM_PACKAGE, plan, larkNpmInstall))) return;
+  if (opts.dryRun) {
+    await larkCliSelfUpdate(plan.prefix);
+    return;
   }
 
   // 让 shell 内 command -v 命中 ~/.local 里的那份
   ensureLocalBinOnPath();
 
-  if (!which('lark-cli')) {
+  const bin = localBinFor('lark-cli');
+  if (!isExecutableFile(bin)) {
     failures += 1;
-    log('!! lark-cli 安装后不在 PATH 上');
+    log(`!! lark-cli 安装后目标命令不可执行: ${bin}`);
     return;
   }
 
   // 自带 update：升级 CLI + 同步 managed Skills
-  const probe = await run('lark-cli', ['update', '--help'], {
+  const reinstall = () => installNpmTool('lark-cli', LARK_CLI_NPM_PACKAGE, { ...plan, mode: 'local' }, larkNpmInstall);
+  const probe = await run(bin, ['update', '--help'], {
     env: baseEnv(), timeoutMs: 30000, capture: true,
   });
   if (probe.code === 0) {
     let upd = await larkCliSelfUpdate(plan.prefix);
     if (upd.code !== 0) {
       log('!! lark-cli update 失败，改用 npm 重装到 ' + plan.prefix);
-      if (await larkNpmInstall(plan.prefix)) {
+      if (await reinstall()) {
         log('==> npm 已重装 lark-cli，再试一次自带 update 同步 skills');
         upd = await larkCliSelfUpdate(plan.prefix);
-        if (upd.code !== 0) log('!! lark-cli update 仍失败：CLI 可能是新版但 skills 未同步');
+        if (upd.code !== 0) {
+          failures += 1;
+          log('!! lark-cli update 仍失败：CLI 可能是新版但 skills 未同步');
+        }
       } else {
-        failures += 1;
         log('!! lark-cli 重装失败');
         return;
       }
     }
   } else {
     log('==> 当前 lark-cli 不支持 update 子命令，改用 npm 安装 latest');
-    if (await larkNpmInstall(plan.prefix)) {
+    if (await reinstall()) {
       const upd = await larkCliSelfUpdate(plan.prefix);
-      if (upd.code !== 0) log('!! lark-cli update 仍不可用，跳过 skills 同步');
+      if (upd.code !== 0) {
+        failures += 1;
+        log('!! lark-cli update 仍不可用，跳过 skills 同步');
+      }
     } else {
-      failures += 1;
       log('!! lark-cli 更新失败');
       return;
     }
@@ -2561,7 +2530,7 @@ async function ensureLark() {
   verifyToolInLocal('lark-cli', plan.existing);
   // 实测 /usr/local 那份 owner 为 nobody、自动卸载不了：只靠 verifyToolInLocal
   // （脚本内已把 ~/.local 前置）会误报成功，而用户的 shell 仍命中旧版。
-  warnShadowCopies('lark-cli', LARK_CLI_NPM_PACKAGE);
+  warnShadowCopies('lark-cli');
 }
 
 // ---------------------------------------------------------------------------
@@ -2618,20 +2587,7 @@ async function multicaCliUpdate() {
  * 因此 Windows 走 install.ps1（上游给出的替代方案）。
  */
 async function runMulticaInstaller() {
-  // 目录必须存在且可写，否则安装器会退到 sudo 分支（见文件顶部注释）。
-  try {
-    fs.mkdirSync(MULTICA_BIN_DIR, { recursive: true });
-  } catch {
-    // 下面统一判断可写性
-  }
-  if (!canWriteDir(MULTICA_BIN_DIR)) {
-    log(`!! multica 安装目录不可写: ${MULTICA_BIN_DIR}（请设置 MULTICA_BIN_DIR 指向可写目录）`);
-    return { code: 1, stdout: '', stderr: '' };
-  }
-  // 安装器结尾用 `command -v multica` 自检，目录不在 PATH 上会 exit 1
-  // （“installed but not found on PATH”），明明装好却记成失败。
-  ensureMulticaBinOnPath();
-
+  if (opts.dryRun) return { code: 0, stdout: '', stderr: '', skipped: true };
   if (IS_WIN) {
     const ps = which('powershell.exe') || which('powershell') || 'powershell.exe';
     // install.ps1 固定写 %USERPROFILE%\.multica\bin，无覆盖变量，不需要注入。
@@ -2645,9 +2601,23 @@ async function runMulticaInstaller() {
     );
   }
 
+  // POSIX 安装目录必须可写，否则安装器会退到 sudo 分支（见文件顶部注释）。
+  try {
+    fs.mkdirSync(MULTICA_BIN_DIR, { recursive: true });
+  } catch {
+    // 下面统一判断可写性
+  }
+  if (!canWriteDir(MULTICA_BIN_DIR)) {
+    log(`!! multica 安装目录不可写: ${MULTICA_BIN_DIR}（请设置 MULTICA_BIN_DIR 指向可写目录）`);
+    return { code: 1, stdout: '', stderr: '' };
+  }
+  // POSIX 安装器结尾用 `command -v multica` 自检。
+  ensureMulticaBinOnPath();
+
   const bash = which('bash') || '/bin/bash';
   return withProxyRetry(
-    (env) => run(bash, ['-c', `curl -fsSL ${MULTICA_INSTALL_SH} | bash`], {
+    // 开 pipefail，避免 curl 下载失败被管道右侧的 bash 退出码掩盖。
+    (env) => run(bash, ['-c', `set -o pipefail; curl -fsSL ${MULTICA_INSTALL_SH} | bash`], {
       // 管道右侧的 bash 继承父进程环境，因此 MULTICA_BIN_DIR 会传到安装器里。
       env: { ...env, MULTICA_BIN_DIR },
       timeoutMs: 900000,
@@ -2769,9 +2739,14 @@ async function restartMulticaDaemon() {
   // 继承 http_proxy/all_proxy 会把它传给之后每个 agent 子进程（2026-09-23 教训）。
   const status = await run('multica', ['daemon', 'status'], {
     env: baseEnv(),
-    timeoutMs: 60000,
+    timeoutMs: 5000,
     capture: true,
   });
+  if (status.timedOut) {
+    failures += 1;
+    log('!! 无法确定 daemon 状态（探测超时），不执行启动或重启');
+    return;
+  }
 
   if (daemonRunning(status)) {
     log('==> multica daemon restart（加载本轮更新的 agent，已清除代理变量）');
@@ -2791,18 +2766,26 @@ async function restartMulticaDaemon() {
     }
   }
 
-  // 重启后校验：装了的 agent 必须在 daemon 的 Agents 列表里，否则说明 PATH 有缺陷
   if (opts.dryRun) return;
-  await new Promise((resolve) => setTimeout(resolve, 2000));
-  const after = await run('multica', ['daemon', 'status'], {
-    env: baseEnv(),
-    timeoutMs: 60000,
-    capture: true,
-  });
+  let after;
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    if (attempt > 0) await new Promise((resolve) => setTimeout(resolve, 1000));
+    after = await run('multica', ['daemon', 'status'], {
+      env: baseEnv(),
+      timeoutMs: 5000,
+      capture: true,
+    });
+    if (daemonRunning(after)) break;
+  }
+  if (!daemonRunning(after)) {
+    failures += 1;
+    log(`!! daemon 收尾后未通过健康检查（status=${after.code}）：${firstLine(after.stdout) || firstLine(after.stderr) || '无输出'}`);
+    return;
+  }
   const agentsLine = `${after.stdout}\n${after.stderr}`
     .split('\n')
     .find((line) => /^agents:/i.test(line.trim()));
-  log(`    daemon 已注册 agents: ${agentsLine ? agentsLine.trim() : '（读不到 status）'}`);
+  log(`    daemon 已运行；注册列表: ${agentsLine ? agentsLine.trim() : '（当前版本未输出 Agents 行）'}`);
   // status 没给出 Agents 行时只提示，不判失败：不同 multica 版本的表格式可能不同
   if (!agentsLine) return;
   for (const want of opts.selectedAgents) {
@@ -2817,17 +2800,54 @@ async function restartMulticaDaemon() {
 // main
 // ---------------------------------------------------------------------------
 
+function previewNpmTool(name, pkg, spec = pkg, workflow = '') {
+  const plan = decideInstallPlan(name, pkg);
+  if (plan.mode !== 'local' || !workflow) {
+    log(`[dry-run] ${name} (${plan.mode}): npm install -g ${spec} --registry=${NPM_REGISTRY} --prefix=${plan.prefix}；校验 ${localBinFor(name)} --version`);
+    if (plan.mode === 'migrate') {
+      log(`[dry-run] 校验通过后处理旧路径: ${plan.existing}${plan.oldPrefix ? `（npm prefix: ${plan.oldPrefix}）` : ''}`);
+    }
+  }
+  if (workflow) log(`[dry-run] ${workflow}；需要时用 npm 安装 ${spec} 到 ${plan.prefix}`);
+}
+
+function previewUpdates() {
+  ensureLocalBinOnPath();
+  for (const { name, pkg } of NPM_TOOLS) {
+    if (selectedTool(name)) previewNpmTool(name, pkg);
+  }
+  if (selectedTool('dsh')) previewNpmTool('dsh', DSH_PKG, `${DSH_PKG}@${DSH_VERSION || DSH_VERSION_TAG}`);
+  if (selectedStage('runtime')) {
+    log(`[dry-run] runtime: 检查本地源码及依赖，按需 clone/安装/构建；注册 ${MULTICA_PROFILE} 并冒烟`);
+  }
+  if (selectedStage('openclaw')) {
+    previewNpmTool('openclaw', OPENCLAW_NPM_PACKAGE, `${OPENCLAW_NPM_PACKAGE}@latest`, `${localBinFor('openclaw')} update --yes --json`);
+  }
+  if (selectedStage('hermes')) {
+    log(`[dry-run] hermes: 优先 hermes update --yes，缺失或失败时用官方安装器（HERMES_HOME=${HERMES_HOME}）`);
+  }
+  if (selectedStage('lark')) {
+    previewNpmTool('lark-cli', LARK_CLI_NPM_PACKAGE, `${LARK_CLI_NPM_PACKAGE}@latest`, `${localBinFor('lark-cli')} update --json`);
+  }
+  if (selectedStage('multica')) {
+    log(`[dry-run] multica: 优先原地 update，缺失或失败时用官方安装器（落点 ${MULTICA_BIN_DIR}）`);
+  }
+  if (selectedStage('multica') || which('multica')) {
+    log('[dry-run] 更新全部通过后，才检查并启动或重启 multica daemon');
+  }
+  log('==> 预览完成；未运行安装、查询 registry 或写入文件');
+  return 0;
+}
+
 async function main() {
   parseArgs(process.argv.slice(2));
   if (opts.help) {
     printHelp();
     return 0;
   }
-
-  try {
-    fs.mkdirSync(LOG_DIR, { recursive: true });
-  } catch {
-    // 目录不可写时仍继续，靠 stdout 输出
+  if (opts.parseError) {
+    log('!! 参数无效，已中止（使用 --help 查看用法）');
+    return 1;
   }
 
   log('========== agent-weekly-update 开始 ==========');
@@ -2840,7 +2860,30 @@ async function main() {
   }
   log(`==> 本轮更新 agents: ${opts.selectedAgents.join(' ')}` +
       `${opts.stages.size > 0 ? `（附加阶段: ${[...opts.stages].join(' ')}）` : ''}`);
+  if (opts.selectedAgents.length === 0 && opts.stages.size === 0) {
+    log('==> 没有可更新的工具，跳过所有操作');
+    return 0;
+  }
 
+  if (opts.dryRun) return previewUpdates();
+  const lock = path.join(LOG_DIR, 'weekly-update.lock');
+  try {
+    fs.mkdirSync(LOG_DIR, { recursive: true });
+    fs.mkdirSync(lock);
+  } catch (err) {
+    log(`!! 无法获取运行锁 ${lock} (${err.code})；如有其它更新正在执行，请等待它结束`);
+    return 1;
+  }
+  logWrites = true;
+  try {
+    return await applySelectedUpdates();
+  } finally {
+    logWrites = false;
+    try { fs.rmdirSync(lock); } catch (err) { log(`!! 无法释放运行锁 ${lock}: ${err.code}`); }
+  }
+}
+
+async function applySelectedUpdates() {
   ensureLocalBinOnPath();
   await detectProxy();
   await diagnose();
@@ -2849,16 +2892,25 @@ async function main() {
     if (selectedTool(tool.name)) await ensureNpmTool(tool);
   }
   // dsh 单独处理：直接装 latest，并带安装方式迁移与自检
-  if (selectedTool('dsh')) await ensureDsh();
+  let dshFailed = false;
+  if (selectedTool('dsh')) {
+    const prior = failures;
+    await ensureDsh();
+    dshFailed = failures !== prior || !which('npm');
+  }
 
-  if (selectedStage('runtime')) await ensureRuntime();
+  if (selectedStage('runtime')) {
+    if (dshFailed) log('!! dsh 阶段失败，跳过依赖它的 runtime 阶段');
+    else await ensureRuntime();
+  }
   if (selectedStage('openclaw')) await ensureOpenclaw();
   if (selectedStage('hermes')) await ensureHermes();
   if (selectedStage('lark')) await ensureLark();
   if (selectedStage('multica')) await ensureMultica();
 
   // 所有 agent 更新完再统一重启一次 daemon（不再在每个阶段里各自 restart）
-  await restartMulticaDaemon();
+  if (failures === 0) await restartMulticaDaemon();
+  else log('!! 更新阶段失败，不启动或重启 daemon');
 
   log(`==> 本轮完成${failures > 0 ? `，有 ${failures} 个步骤失败` : '，全部成功'}`);
   return failures > 0 ? 1 : 0;

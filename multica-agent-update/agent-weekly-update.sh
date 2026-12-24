@@ -16,7 +16,7 @@
 #   - daemon 相关命令一律剔除代理变量，避免长驻进程继承（2026-09-23 教训）
 #   - 默认只更新 dsh + runtime；用 --agents 选择其它 agent，--all 更新全部，
 #     --exists 只更新本机已安装的 agent
-#   - 所有 agent 更新完成后，统一执行一次 multica daemon restart
+#   - 所选阶段全部通过后，统一校验并启动或重启 multica daemon
 #   - openclaw / hermes 视为 agent，但安装步骤固定在 lark-cli 之前执行
 #
 # 调度：
@@ -473,7 +473,7 @@ LOG_FILE="$LOG_DIR/weekly-update.log"
 
 NPM_REGISTRY="https://registry.npmmirror.com/"
 PROXY_HTTP="${PROXY_HTTP:-http://127.0.0.1:7890}"
-PROXY_SOCKS="${PROXY_SOCKS:-http://127.0.0.1:7891}"
+PROXY_SOCKS="${PROXY_SOCKS:-socks5://127.0.0.1:7891}"
 MULTICA_PROFILE="${MULTICA_PROFILE:-multica}"
 MULTICA_SERVER_URL="https://mica.os-uat.tcredit.com"
 MULTICA_INSTALL_SH="https://raw.githubusercontent.com/multica-ai/multica/main/scripts/install.sh"
@@ -509,8 +509,10 @@ AGENTS=""          # 空 = 用默认（dsh）；具体由 resolve_agents 填充
 AGENTS_GIVEN=0     # 用户是否显式指定过 --agents/--only/--all
 EXISTS_ONLY=0      # --exists：只更新本机已安装的 agent
 SHOW_HELP=0
+PARSE_ERROR=0      # 参数解析出错时置 1，main 直接失败退出
 
 failures=0
+log_writes=0
 proxy_ok=0
 npm_missing_reported=0
 TIMEOUT_BIN=""
@@ -529,7 +531,9 @@ log() {
     local line
     line="[$(date '+%F %T')] $*"
     printf '%s\n' "$line"
-    printf '%s\n' "$line" >>"$LOG_FILE" 2>/dev/null
+    if [ "$log_writes" = 1 ]; then
+        printf '%s\n' "$line" >>"$LOG_FILE" 2>/dev/null || true
+    fi
 }
 
 # 仅供被 $(...) 捕获的函数内部使用：终端输出走 stderr，避免污染返回的版本号
@@ -552,7 +556,7 @@ usage() {
 
 阶段顺序: reasonix -> codex -> claude -> dsh -> runtime -> openclaw -> hermes -> lark-cli -> multica -> daemon restart
 附加阶段（可与 --agents 混写）: runtime / openclaw / hermes / lark / multica；--all 会全部包含
-更新完成后统一执行一次 multica daemon restart，让 daemon 重新扫描到新版本 CLI
+所选阶段全部通过后，才启动或重启 multica daemon 并检查运行状态
 日志文件: $LOG_FILE
 示例:
   bash $(cd "$(dirname "$0")" && pwd)/agent-weekly-update.sh              # 只更新 dsh + runtime
@@ -569,25 +573,61 @@ parse_args() {
             --dry-run) DRY_RUN=1 ;;
             --force-rebuild) FORCE_REBUILD=1 ;;
             --agents)
-                shift
-                AGENTS="${1:-}"
-                AGENTS_GIVEN=1
+                if [ $# -lt 2 ] || [ -z "${2:-}" ] || [ "${2#-}" != "$2" ]; then
+                    log "!! --agents 需要一个非空的 agent 列表（逗号分隔）"
+                    PARSE_ERROR=1
+                    # 空字符串值（--agents ""）直接吞掉，避免再被当成未知参数；
+                    # 缺值或以 - 开头的下一个参数不吞，留给循环继续解析。
+                    [ $# -ge 2 ] && [ -z "${2:-}" ] && shift
+                else
+                    AGENTS="$2"
+                    AGENTS_GIVEN=1
+                    shift
+                fi
                 ;;
-            --agents=*) AGENTS="${1#--agents=}"; AGENTS_GIVEN=1 ;;
+            --agents=*)
+                AGENTS="${1#--agents=}"
+                AGENTS_GIVEN=1
+                if [ -z "$AGENTS" ]; then
+                    log "!! --agents= 需要非空的 agent 列表（逗号分隔）"
+                    PARSE_ERROR=1
+                fi
+                ;;
             --all) AGENTS="all"; AGENTS_GIVEN=1 ;;
             --exists) EXISTS_ONLY=1 ;;
             # --only 是旧参数名，保留兼容：同样可选 agent 名，另支持 runtime/multica/npm
             --only)
-                shift
-                AGENTS="${1:-}"
-                AGENTS_GIVEN=1
+                if [ $# -lt 2 ] || [ -z "${2:-}" ] || [ "${2#-}" != "$2" ]; then
+                    log "!! --only 需要一个非空的 agent/阶段名"
+                    PARSE_ERROR=1
+                    [ $# -ge 2 ] && [ -z "${2:-}" ] && shift
+                else
+                    AGENTS="$2"
+                    AGENTS_GIVEN=1
+                    shift
+                fi
                 ;;
-            --only=*) AGENTS="${1#--only=}"; AGENTS_GIVEN=1 ;;
+            --only=*)
+                AGENTS="${1#--only=}"
+                AGENTS_GIVEN=1
+                if [ -z "$AGENTS" ]; then
+                    log "!! --only= 需要非空的 agent/阶段名"
+                    PARSE_ERROR=1
+                fi
+                ;;
             --help|-h) SHOW_HELP=1 ;;
-            *) log "!! 未知参数: $1（使用 --help 查看用法）" ;;
+            *)
+                log "!! 未知参数: $1（使用 --help 查看用法）"
+                PARSE_ERROR=1
+                ;;
         esac
         shift
     done
+    # --exists 是独立模式，与显式选择混用会让 ``--all`` 被静默忽略，必须报错
+    if [ "$EXISTS_ONLY" = 1 ] && [ "$AGENTS_GIVEN" = 1 ]; then
+        log "!! --exists 不能与 --agents/--only/--all 同时使用"
+        PARSE_ERROR=1
+    fi
 }
 
 # ---------------------------------------------------------------------------
@@ -612,12 +652,16 @@ is_known_agent() {
 
 resolve_selection() {
     local raw names="" tok stages="" bad="" want_all=0
+    local tokens
 
     if [ "$EXISTS_ONLY" = 1 ]; then
+        if [ "$AGENTS_GIVEN" = 1 ]; then
+            log "!! --exists 不能与 --agents/--only/--all 同时使用" >&2
+            return 1
+        fi
         # --exists：沿 ALL_AGENTS 逐个探测可执行文件；本地 ~/.local/bin 也算
         # （resolve_selection 在 PATH 前置之前执行，必须显式检查该目录）。
-        # 注意：--exists 只更新已存在的 agent，不额外附带 runtime/lark/multica；
-        # 末尾仍统一执行 multica daemon restart。
+        # --exists 只选已安装的 agent；如果选中 dsh，则带上依赖它的 runtime。
         for tok in $ALL_AGENTS; do
             if command -v "$tok" >/dev/null 2>&1 || [ -x "$LOCAL_BIN/$tok" ]; then
                 names="$names $tok"
@@ -627,7 +671,7 @@ resolve_selection() {
         if [ -n "$names" ]; then
             log "==> --exists 检测到已安装的 agent: $names"
         else
-            log "==> --exists 未检测到任何已安装的 agent（仅执行 multica daemon restart）"
+            log "==> --exists 未检测到任何已安装的 agent"
         fi
         # 与显式 --agents 一样，由选中 agent 反推阶段（dsh -> runtime 等）
         if [ -z "$names" ]; then
@@ -640,8 +684,13 @@ resolve_selection() {
         SELECTED_STAGES="runtime"
         return 0
     else
-        raw="$(printf '%s' "$AGENTS" | tr ',' ' ')"
-        for tok in $raw; do
+        raw="$(printf '%s' "$AGENTS" | tr ',[:space:]' ' ')"
+        case "$raw" in
+            *[![:space:]]*) ;;
+            *) log "!! --agents/--only 需要非空的 agent 列表" >&2; return 1 ;;
+        esac
+        read -r -a tokens <<< "$raw"
+        for tok in "${tokens[@]}"; do
             case "$tok" in
                 all|npm) want_all=1 ;;
                 runtime) stages="$stages runtime" ;;
@@ -744,7 +793,12 @@ can_write_dir() {
 }
 
 file_mtime() {
-    stat -f %m "$1" 2>/dev/null || stat -c %Y "$1" 2>/dev/null || echo 0
+    local value
+    if value="$(stat -c %Y "$1" 2>/dev/null)" || value="$(stat -f %m "$1" 2>/dev/null)"; then
+        printf '%s\n' "$value"
+    else
+        printf '0\n'
+    fi
 }
 
 dir_newest() {
@@ -819,16 +873,38 @@ plugin_dsh_range() {
 # 执行封装：日志 tee、代理 env、超时
 # ---------------------------------------------------------------------------
 
-env_base() {
-    env -u https_proxy -u http_proxy -u all_proxy \
-        -u HTTPS_PROXY -u HTTP_PROXY -u ALL_PROXY \
-        -u no_proxy -u NO_PROXY "$@"
-}
-
-env_proxy() {
-    env https_proxy="$PROXY_HTTP" http_proxy="$PROXY_HTTP" all_proxy="$PROXY_SOCKS" \
-        HTTPS_PROXY="$PROXY_HTTP" HTTP_PROXY="$PROXY_HTTP" ALL_PROXY="$PROXY_SOCKS" "$@"
-}
+# macOS 无 GNU timeout 时，用 Bash 作业控制为命令和 watchdog 分配独立组。
+timed_exec() (
+    local secs="$1" flag pid wd rc
+    shift
+    if [ -n "$TIMEOUT_BIN" ]; then
+        exec "$TIMEOUT_BIN" --kill-after=2 "$secs" "$@"
+    fi
+    flag="$(mktemp "${TMPDIR:-/tmp}/awu-deadline.XXXXXX")" || return 125
+    set -m
+    "$@" & pid=$!
+    (
+        set +m
+        sleep "$secs"
+        printf 'timeout\n' >"$flag"
+        kill -TERM -- "-$pid" 2>/dev/null
+        sleep 2
+        kill -KILL -- "-$pid" 2>/dev/null
+    ) </dev/null >/dev/null 2>&1 & wd=$!
+    trap 'kill -TERM -- "-$wd" "-$pid" 2>/dev/null; rm -f "$flag"; exit 130' INT TERM
+    wait "$pid" 2>/dev/null
+    rc=$?
+    if [ -s "$flag" ]; then
+        # 首进程退出并不表示忽略 TERM 的子进程已退出；等 watchdog 完成 KILL。
+        wait "$wd" 2>/dev/null
+        rc=124
+    else
+        kill -TERM -- "-$wd" 2>/dev/null
+        wait "$wd" 2>/dev/null
+    fi
+    rm -f "$flag"
+    return "$rc"
+)
 
 # run_cmd <秒> [--proxy] <命令...>
 run_cmd() {
@@ -846,62 +922,42 @@ run_cmd() {
 
     log "\$ $*"
 
-    local rc=0
-    if [ -n "$TIMEOUT_BIN" ]; then
-        if [ "$envmode" = proxy ]; then
-            "$TIMEOUT_BIN" "$secs" env https_proxy="$PROXY_HTTP" http_proxy="$PROXY_HTTP" \
-                all_proxy="$PROXY_SOCKS" HTTPS_PROXY="$PROXY_HTTP" HTTP_PROXY="$PROXY_HTTP" \
-                ALL_PROXY="$PROXY_SOCKS" "$@" 2>&1 | tee -a "$LOG_FILE"
-        else
-            "$TIMEOUT_BIN" "$secs" env -u https_proxy -u http_proxy -u all_proxy \
-                -u HTTPS_PROXY -u HTTP_PROXY -u ALL_PROXY -u no_proxy -u NO_PROXY \
-                "$@" 2>&1 | tee -a "$LOG_FILE"
-        fi
-        rc=${PIPESTATUS[0]}
+    local rc=0 out
+    out="$(mktemp "${TMPDIR:-/tmp}/awu-out.XXXXXX")" || return 125
+    if [ "$envmode" = proxy ]; then
+        timed_exec "$secs" env https_proxy="$PROXY_HTTP" http_proxy="$PROXY_HTTP" all_proxy="$PROXY_SOCKS" \
+            HTTPS_PROXY="$PROXY_HTTP" HTTP_PROXY="$PROXY_HTTP" ALL_PROXY="$PROXY_SOCKS" \
+            "$@" >"$out" 2>&1 || rc=$?
     else
-        # 降级：后台执行 + 定时 kill，超时返回 124
-        local out flag pid wd
-        out="$(mktemp "${TMPDIR:-/tmp}/awu-out.XXXXXX")"
-        flag="$(mktemp "${TMPDIR:-/tmp}/awu-flag.XXXXXX")"
-        rm -f "$flag"
-
-        if [ "$envmode" = proxy ]; then
-            env https_proxy="$PROXY_HTTP" http_proxy="$PROXY_HTTP" all_proxy="$PROXY_SOCKS" \
-                HTTPS_PROXY="$PROXY_HTTP" HTTP_PROXY="$PROXY_HTTP" ALL_PROXY="$PROXY_SOCKS" \
-                "$@" >"$out" 2>&1 &
-        else
-            env -u https_proxy -u http_proxy -u all_proxy \
-                -u HTTPS_PROXY -u HTTP_PROXY -u ALL_PROXY -u no_proxy -u NO_PROXY \
-                "$@" >"$out" 2>&1 &
-        fi
-        pid=$!
-
-        ( sleep "$secs"; : >"$flag"; kill -TERM "$pid" 2>/dev/null; sleep 2; kill -KILL "$pid" 2>/dev/null ) >/dev/null 2>&1 &
-        wd=$!
-
-        wait "$pid"
-        rc=$?
-        kill "$wd" 2>/dev/null
-        wait "$wd" 2>/dev/null
-
-        tee -a "$LOG_FILE" <"$out"
-        rm -f "$out"
-
-        if [ -f "$flag" ]; then
-            rm -f "$flag"
-            log "!! 命令超时(${secs}s): $*"
-            return 124
-        fi
+        timed_exec "$secs" env -u https_proxy -u http_proxy -u all_proxy \
+            -u HTTPS_PROXY -u HTTP_PROXY -u ALL_PROXY -u no_proxy -u NO_PROXY \
+            "$@" >"$out" 2>&1 || rc=$?
     fi
-
+    tee -a "$LOG_FILE" <"$out"
+    rm -f "$out"
+    if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
+        log "!! 命令超时或被强制终止(${secs}s): $*"
+        return 124
+    fi
     return "$rc"
 }
 
-# 只读捕获：版本、npm prefix、daemon status 等，dry-run 下也执行
+# 只读探针也有期限；保留退出状态供调用方判断。
 capture_base() {
-    env -u https_proxy -u http_proxy -u all_proxy \
+    capture_base_for 20 "$@"
+}
+
+capture_base_for() {
+    local secs="$1" out rc=0
+    shift
+    out="$(mktemp "${TMPDIR:-/tmp}/awu-capture.XXXXXX")" || return 125
+    timed_exec "$secs" env -u https_proxy -u http_proxy -u all_proxy \
         -u HTTPS_PROXY -u HTTP_PROXY -u ALL_PROXY \
-        -u no_proxy -u NO_PROXY "$@" 2>&1
+        -u no_proxy -u NO_PROXY "$@" >"$out" 2>&1 || rc=$?
+    # 通用状态/版本读取需要 stderr 诊断；pnpm store 单独分离两个流。
+    cat "$out"
+    rm -f "$out"
+    return "$rc"
 }
 
 # 判断本次失败是否属于网络类问题：只有网络问题才值得换代理重试。
@@ -915,7 +971,7 @@ net_failure_since() {
     new="$(tail -n +$(( ${start:-0} + 1 )) "$LOG_FILE" 2>/dev/null)"
     [ -n "$new" ] || return 1
     printf '%s' "$new" | grep -qiE \
-        'ETIMEDOUT|ECONNREFUSED|ECONNRESET|ENOTFOUND|EAI_AGAIN|EHOSTUNREACH|ENETUNREACH|ERR_SOCKET|getaddrinfo|socket hang up|connection refused|network error|network timeout|request to .* failed|certificate|TLS handshake|(^|[^0-9])(429|502|503|504)([^0-9]|$)'
+        'ETIMEDOUT|ECONNREFUSED|ECONNRESET|ECONNABORTED|EPROTO|ENOTFOUND|EAI_AGAIN|EHOSTUNREACH|ENETUNREACH|ERR_SOCKET|ERR_SSL|getaddrinfo|socket hang up|connection refused|connection timed out|timed out|timeout was reached|operation timed out|could not resolve host|couldn.t resolve host|temporary failure in name resolution|name or service not known|no such host|failed to connect|connect to .* failed|network error|network timeout|request to .* failed|certificate|TLS handshake|SSL_ERROR|SSL_connect|LibreSSL|(^|[^0-9])(429|502|503|504)([^0-9]|$)'
 }
 
 # 网络步骤：直连失败且失败原因确实与网络有关时，才带代理重试一次
@@ -928,8 +984,8 @@ retry_net() {
     run_cmd "$secs" "$@" || rc=$?
     [ "$rc" -eq 0 ] && return 0
 
-    # 超时基本等同「等不到响应」，同样值得换代理再试
-    [ "$rc" -eq 124 ] && net=1
+    # 超时后不重跑有副作用的命令：脱离进程组的第三方子进程可能仍在写入。
+    [ "$rc" -ne 124 ] || return "$rc"
     if [ "$net" -eq 0 ] && net_failure_since "${log_start:-0}"; then
         net=1
     fi
@@ -964,17 +1020,19 @@ detect_proxy() {
 }
 
 tool_version() {
-    local name="$1" bin
+    local name="$1" bin out
     bin="$(command -v "$name" 2>/dev/null)" || return 0
     [ -n "$bin" ] || return 0
-    "$bin" --version 2>/dev/null | head -n 1
+    out="$(capture_base "$bin" --version)" || return 0
+    printf '%s\n' "$out" | head -n 1
 }
 
 npm_global_prefix() {
-    local npm
+    local npm out
     npm="$(command -v npm 2>/dev/null)" || return 1
     [ -n "$npm" ] || return 1
-    "$npm" prefix -g 2>/dev/null | tail -n 1
+    out="$(capture_base "$npm" prefix -g)" || return 1
+    printf '%s\n' "$out" | tail -n 1
 }
 
 diagnose() {
@@ -984,7 +1042,7 @@ diagnose() {
     local npm
     npm="$(command -v npm 2>/dev/null)" || npm=""
     if [ -n "$npm" ]; then
-        log "    npm 版本: $("$npm" -v 2>/dev/null | head -n 1)"
+        log "    npm 版本: $(capture_base "$npm" -v | head -n 1)"
     fi
     log "    npm 全局 prefix: $(npm_global_prefix || echo 未知)"
     log "    git: $(command -v git 2>/dev/null || echo 未找到)"
@@ -1055,7 +1113,7 @@ diagnose() {
 # 三种情形：
 #   fresh   没装过            -> 直接装到 ~/.local
 #   local   已在 ~/.local     -> 原地升级（唯一允许 in-place 的情形）
-#   migrate 装在别处          -> 先卸载旧位置，再装到 ~/.local
+#   migrate 装在别处          -> 先安装并校验 ~/.local，再处理旧位置
 PLAN_MODE=""
 PLAN_PREFIX=""
 PLAN_EXISTING=""
@@ -1120,7 +1178,8 @@ decide_install_plan() {
     fi
 
     # 装在别的 npm prefix（Homebrew / 自定义前缀）：记下来，稍后卸载
-    prefix="$(npm_global_prefix || true)"
+    prefix=""
+    [ "$DRY_RUN" = 1 ] || prefix="$(npm_global_prefix || true)"
     old_prefix="$(npm_prefix_of_path "$real" || true)"
     PLAN_MODE=migrate
     if [ -n "$old_prefix" ]; then
@@ -1141,6 +1200,7 @@ verify_tool_in_local() {
     hit="$(command -v "$name" 2>/dev/null || true)"
     want="$LOCAL_BIN/$name"
     if [ -z "$hit" ]; then
+        failures=$((failures + 1))
         log "!! $name 安装后不在 PATH 上"
         return 0
     fi
@@ -1175,6 +1235,21 @@ all_cmd_copies() {
         done | awk 'NF && !seen[$0]++'
 }
 
+# 用户 shell 实际会命中的命令路径：按进入脚本时的 ORIGINAL_PATH 顺序，
+# 取第一个可执行文件（不含脚本自己前置的 $LOCAL_BIN）。
+user_path_hit() {
+    local name="$1" dir p
+    local IFS=":"
+    for dir in $ORIGINAL_PATH; do
+        [ -n "$dir" ] || continue
+        p="$dir/$name"
+        [ -f "$p" ] && [ -x "$p" ] || continue
+        printf '%s\n' "$p"
+        return 0
+    done
+    return 1
+}
+
 # 核对「除了 ~/.local 那份，PATH 上还有没有别的副本」。
 #
 # verify_tool_in_local 只看 PATH 命中的那一份，而脚本自己前置了 $LOCAL_BIN，
@@ -1182,9 +1257,10 @@ all_cmd_copies() {
 # （~/.local 1.0.101 / /usr/local 1.0.48，后者 owner 为 nobody 卸不掉）：
 # 脚本日志报升级成功，实际用户跑的还是旧版。这类残留只打一行 log 会被当噪音
 # 忽略，所以按硬失败记账，并给出逐条可粘贴的清理命令。
-# 不在 PATH 上的残留副本检测不到，但也影响不到「谁在跑」，可以不管。
+# 判定只看用户 shell 实际会命中哪份：ORIGINAL_PATH 上排在前面的才算真遮蔽，
+# 排在 ~/.local 后面的副本用户根本不会跑到，只提示不判失败（避免误报）。
 warn_shadow_copies() {
-    local name="$1" pkg="${2:-}" want list p
+    local name="$1" want list hit hit_real p
     [ "$DRY_RUN" = 1 ] && return 0
 
     want="$(resolve_path "$LOCAL_BIN/$name" 2>/dev/null || printf '%s\n' "$LOCAL_BIN/$name")"
@@ -1192,25 +1268,28 @@ warn_shadow_copies() {
         [ "$p" = "$want" ] && continue
         printf '%s\n' "$p"
     done)"
-    [ -n "$list" ] || return 0
-
-    failures=$((failures + 1))
-    log "!! ${name} 在 PATH 上还有别的副本，实际跑哪份由 PATH 顺序决定："
-    while IFS= read -r p; do
-        [ -n "$p" ] || continue
-        log "     $p"
-    done <<EOF
+    hit="$(user_path_hit "$name" || true)"
+    if [ -z "$hit" ]; then
+        log "!! ${name}: 进入脚本时的 PATH 没有此命令，请核对调用环境是否包含 $LOCAL_BIN"
+        return 0
+    fi
+    hit_real="$(resolve_path "$hit")"
+    if [ "$hit_real" = "$want" ]; then
+        [ -n "$list" ] || return 0
+        log "==> ${name}: 原始 PATH 先命中 ${hit}（~/.local 那份），其余副本不影响执行"
+        while IFS= read -r p; do
+            [ -n "$p" ] && log "     ($p)"
+        done <<EOF
 $list
 EOF
-    log "   逐条清理（无权限的自己加管理员前缀）："
+        return 0
+    fi
+
+    failures=$((failures + 1))
+    log "!! ${name}: 原始 PATH 先命中 ${hit}，而升级后的命令在 ${LOCAL_BIN}/${name}"
+    log "   请调整 PATH 优先级，或确认归属后通过原安装器处理旧副本："
     while IFS= read -r p; do
-        [ -n "$p" ] || continue
-        log "     rm -f $p"
-        case "$p" in
-            */lib/node_modules/*)
-                [ -n "$pkg" ] && log "     rm -rf ${p%%/lib/node_modules/*}/lib/node_modules/$pkg"
-                ;;
-        esac
+        [ -n "$p" ] && log "     $p"
     done <<EOF
 $list
 EOF
@@ -1231,7 +1310,7 @@ uninstall_npm_pkg() {
         log "   请手工执行：sudo npm uninstall -g $pkg --prefix=$prefix"
         return 1
     fi
-    npm uninstall -g "$pkg" --prefix="$prefix" >/dev/null 2>&1
+    run_cmd 120 npm uninstall -g "$pkg" --prefix="$prefix" >/dev/null 2>&1
 }
 
 takeover_cmd() {
@@ -1259,11 +1338,19 @@ takeover_cmd() {
         return 0
     fi
 
-    if rm -f "$old" && ln -s "$new" "$old"; then
+    [ -f "$new" ] && [ -x "$new" ] || { log "!! 新命令不可执行，保留 $old"; return 1; }
+    local tmp
+    tmp="$(mktemp -d "$(dirname "$old")/.awu-link.XXXXXX")" || return 1
+    # 先在同一文件系统准备链接。只有最后一步替换旧路径，失败时旧命令仍可用。
+    if ln -s "$new" "$tmp/link" && mv -f "$tmp/link" "$old"; then
         log "==> $action"
     else
+        [ ! -L "$tmp/link" ] || rm -f "$tmp/link"
+        rmdir "$tmp" 2>/dev/null || true
         log "!! 接管失败 $old"
+        return 1
     fi
+    rmdir "$tmp" 2>/dev/null || true
 }
 
 # 安装前把「与目标落点同路径」的旧命令挪开。
@@ -1275,25 +1362,20 @@ STASHED_BIN=""
 STASHED_BACKUP=""
 
 stash_conflicting_bin() {
-    local name="$1" existing="$2" target backup edir tdir
+    local target="$1" backup
     STASHED_BIN=""
     STASHED_BACKUP=""
-    [ -n "$existing" ] || return 0
-    target="$LOCAL_BIN/$name"
-    edir="$(resolve_path "$(dirname "$existing")" 2>/dev/null || dirname "$existing")"
-    tdir="$(resolve_path "$(dirname "$target")" 2>/dev/null || dirname "$target")"
-    [ "$edir" = "$tdir" ] && [ "$(basename "$existing")" = "$name" ] || return 0
-    backup="${target}.bak.$(date +%Y%m%d%H%M%S)"
-    if [ "$DRY_RUN" = 1 ]; then
-        log "[dry-run] 将先挪开与目标同路径的旧命令: ${target} -> ${backup}"
-        return 0
-    fi
+    [ -e "$target" ] || [ -L "$target" ] || return 0
+    [ ! -d "$target" ] || [ -L "$target" ] || return 1
+    backup="$(mktemp "${target}.awu-backup.XXXXXX")" || return 1
     if mv "$target" "$backup" 2>/dev/null; then
         STASHED_BIN="$target"
         STASHED_BACKUP="$backup"
         log "==> 已把旧命令挪开（避免 npm EEXIST）: ${target} -> ${backup}"
     else
-        log "!! 无法挪开 ${target}，npm 安装可能因 EEXIST 失败"
+        rm -f "$backup"
+        log "!! 无法暂存 ${target}，跳过安装以保留旧命令"
+        return 1
     fi
 }
 
@@ -1304,9 +1386,21 @@ restore_stashed_bin() {
         STASHED_BACKUP=""
         return 0
     fi
-    if [ ! -e "$STASHED_BIN" ] && [ ! -L "$STASHED_BIN" ]; then
-        mv "$STASHED_BACKUP" "$STASHED_BIN" 2>/dev/null && \
-            log "==> 安装失败，已还原旧命令: ${STASHED_BIN}"
+    # 不递归删除未知目录，先把半成品目录隔离到同一文件系统。
+    local quarantine="" ready=0
+    if [ -d "$STASHED_BIN" ] && [ ! -L "$STASHED_BIN" ]; then
+        if quarantine="$(mktemp -d "${STASHED_BIN}.awu-partial.XXXXXX")" &&
+            mv "$STASHED_BIN" "$quarantine/partial"; then
+            ready=1
+            log "!! 安装留下的目录已隔离在 ${quarantine}/partial"
+        fi
+    elif rm -f "$STASHED_BIN"; then
+        ready=1
+    fi
+    if [ "$ready" = 1 ] && mv "$STASHED_BACKUP" "$STASHED_BIN"; then
+        log "==> 安装失败，已还原旧命令: ${STASHED_BIN}"
+    else
+        log "!! 无法恢复 ${STASHED_BIN}；旧命令保存在 ${STASHED_BACKUP}"
     fi
     STASHED_BIN=""
     STASHED_BACKUP=""
@@ -1319,34 +1413,68 @@ drop_stashed_bin() {
     STASHED_BACKUP=""
 }
 
-# npm 装好后清理旧的独立安装，避免下一轮又被判成 migrate：
-#   claude: ~/.local/share/claude/versions（原生安装器的版本目录）
-#   codex : ~/.codex/packages/standalone/releases
-# 只在「当前命令已不在旧目录里」时才清理，避免把正在用的二进制删掉。
-cleanup_legacy_install() {
-    local name="$1" dir="" real=""
-    case "$name" in
-        claude) dir="$HOME_DIR/.local/share/claude/versions" ;;
-        codex) dir="$HOME_DIR/.codex/packages/standalone/releases" ;;
-        *) return 0 ;;
-    esac
-    [ -d "$dir" ] || return 0
-    real="$(resolve_path "$(command -v "$name" 2>/dev/null || true)" 2>/dev/null || true)"
-    case "$real" in
-        "$dir"/*)
-            log "    当前 ${name} 仍来自旧目录 ${dir}，跳过清理"
-            return 0
-            ;;
-    esac
+# 安装与切换集中管理。先验证目标 bin，不能用 PATH 上仍可运行的旧命令代替。
+# 独立版 Codex / Claude 的版本目录可能仍有其它命令引用，不自动清理。
+install_npm_target() {
+    local name="$1" pkg="$2" mode="$3" old_prefix="$4" existing="$5"
+    shift 5
+    local target="$LOCAL_BIN/$name" old_real="" new_real
     if [ "$DRY_RUN" = 1 ]; then
-        log "[dry-run] 清理旧独立安装目录: ${dir}"
+        "$@"
+        return $?
+    fi
+    if [ "$mode" = migrate ] && [ -n "$existing" ] &&
+        { [ "$(resolve_path "$(dirname "$existing")")" != "$(resolve_path "$LOCAL_BIN")" ] ||
+          [ "$(basename "$existing")" != "$name" ]; }; then
+        old_real="$(resolve_path "$existing")"
+    fi
+    if [ "$mode" != local ] && ! stash_conflicting_bin "$target"; then
+        log "!! ${name} 目标路径无法安全暂存，保留旧安装"
+        return 1
+    fi
+    if ! "$@"; then
+        restore_stashed_bin
+        return 1
+    fi
+    if [ ! -x "$target" ]; then
+        log "!! $target 缺少可执行文件，重装一次"
+        if ! "$@"; then
+            restore_stashed_bin
+            return 1
+        fi
+    fi
+    new_real="$(resolve_path "$target")"
+    if { [ -n "$old_real" ] && [ "$new_real" = "$old_real" ]; } || is_npm_managed "$new_real" "$old_prefix"; then
+        log "!! ${target} 仍引用旧安装，不接管或卸载旧命令"
+        restore_stashed_bin
+        return 1
+    fi
+    if ! verify_npm_target "$name"; then
+        restore_stashed_bin
+        return 1
+    fi
+    drop_stashed_bin
+    if [ "$mode" = migrate ]; then
+        if [ -n "$old_prefix" ]; then
+            if uninstall_npm_pkg "$pkg" "$old_prefix"; then
+                log "==> 已从 $old_prefix 卸载 $pkg"
+            else
+                log "!! 旧位置 $old_prefix 未能卸载，新版仍保留在 ${LOCAL_PREFIX}"
+            fi
+        elif ! takeover_cmd "$name" "$existing"; then
+            log "!! 未能接管 ${existing}，请核对原始 PATH"
+        fi
+    fi
+}
+
+verify_npm_target() {
+    local target="$LOCAL_BIN/$1" version
+    if [ -f "$target" ] && [ -x "$target" ] && version="$(capture_base_for 30 "$target" --version)" && [ -n "$version" ]; then
+        log "==> 目标命令已验证: $target ($version)"
         return 0
     fi
-    if rm -rf "$dir" 2>/dev/null; then
-        log "==> 已清理旧独立安装目录: ${dir}"
-    else
-        log "!! 无法清理旧独立安装目录: ${dir}"
-    fi
+    log "!! 目标命令 $target 未通过版本检查"
+    return 1
 }
 
 npm_install() {
@@ -1383,59 +1511,20 @@ ensure_npm_tool() {
     [ -n "$existing" ] && log "    现有命令: $existing -> $real"
     [ "$mode" = migrate ] && log "    需要迁移到 ${LOCAL_PREFIX}（旧位置：${old_prefix:-非 npm 安装}）"
 
-    # migrate：先把旧位置的安装卸掉，避免两份并存导致 PATH 命中旧版。
-    # 卸载失败不阻断安装——先把新版装好更重要，旧副本再提示手工清理。
-    if [ "$mode" = migrate ] && [ -n "$old_prefix" ]; then
-        if uninstall_npm_pkg "$pkg" "$old_prefix"; then
-            log "==> 已从 $old_prefix 卸载 $pkg"
-        else
-            log "!! 旧位置 $old_prefix 未能卸载，安装后可能出现两份并存"
-        fi
-    fi
-
-    # 非 npm 管理的旧安装恰好占着目标 bin 路径（例如 claude 的原生安装软链）：
-    # npm 会以 EEXIST 拒绝覆盖，而 takeover 只在安装成功后执行 -> 死锁。
-    # 所以先在安装前把旧命令挪开；装不上再还原。
-    if [ "$mode" = migrate ] && [ -z "$old_prefix" ]; then
-        stash_conflicting_bin "$name" "$existing"
-    fi
-
-    if ! npm_install "$pkg" "$prefix" "$secs" "$allow"; then
-        restore_stashed_bin
+    if ! install_npm_target "$name" "$pkg" "$mode" "$old_prefix" "$existing" \
+        npm_install "$pkg" "$prefix" "$secs" "$allow"; then
         failures=$((failures + 1))
         log "!! $name 安装失败"
         return 0
     fi
-
-    # npm 偶发丢失 bin 链接：命令不在 PATH 就重装一次
-    if [ "$DRY_RUN" != 1 ] && ! command -v "$name" >/dev/null 2>&1; then
-        log "!! $name 命令在安装后丢失，自动重装一次"
-        if ! npm_install "$pkg" "$prefix" "$secs" "$allow" || ! command -v "$name" >/dev/null 2>&1; then
-            restore_stashed_bin
-            failures=$((failures + 1))
-            log "!! $name 重装失败"
-            return 0
-        fi
-    fi
-
-    drop_stashed_bin
-
-    # migrate 但旧位置不是 npm 管理的（standalone / brew / 单文件）：
-    # 没有 --prefix 可卸载，只能把旧命令路径改指向新装的 bin。
-    # 例如 claude 曾被装成 ~/.local/share/claude/versions/x 的软链。
-    if [ "$mode" = migrate ] && [ -z "$old_prefix" ]; then
-        takeover_cmd "$name" "$existing"
-    fi
+    [ "$DRY_RUN" != 1 ] || return 0
 
     local after
     after="$(tool_version "$name")"
     log "==> $name 版本: ${before:-(未安装)} -> ${after:-(未知)}（命令 $(command -v "$name" 2>/dev/null || echo 未找到)）"
 
     verify_tool_in_local "$name" "$existing"
-    warn_shadow_copies "$name" "$pkg"
-
-    # 装成功后清理旧的独立安装目录，否则下一轮仍被判成 migrate 并再次踩坑
-    cleanup_legacy_install "$name"
+    warn_shadow_copies "$name"
 }
 
 # ---------------------------------------------------------------------------
@@ -1448,7 +1537,7 @@ ensure_npm_tool() {
 
 dsh_current_version() {
     command -v dsh >/dev/null 2>&1 || { printf '\n'; return 0; }
-    dsh --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?' | head -n 1
+    tool_version dsh | grep -oE '[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?' | head -n 1
 }
 
 # 安装指定版本到目标 prefix
@@ -1472,7 +1561,7 @@ resolve_dsh_target() {
 
     # 默认 latest；问一下 registry 只为日志里能看到具体版本号
     local tag="${DSH_VERSION_TAG:-latest}" tagged
-    tagged="$(npm view "$DSH_NPM_PACKAGE@$tag" version \
+    tagged="$(capture_base_for 30 npm view "$DSH_NPM_PACKAGE@$tag" version \
         --registry="$NPM_REGISTRY" 2>/dev/null \
         | grep -oE '[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?' | head -n 1)"
     if [ -n "$tagged" ]; then
@@ -1522,37 +1611,11 @@ ensure_dsh() {
         return 0
     fi
 
-    # migrate：先卸掉旧位置，避免两份并存时 PATH 仍命中旧版
-    if [ "$mode" = migrate ] && [ -n "$old_prefix" ]; then
-        if uninstall_npm_pkg "$DSH_NPM_PACKAGE" "$old_prefix"; then
-            log "==> 已从 $old_prefix 卸载 $DSH_NPM_PACKAGE"
-        else
-            log "!! 旧位置 $old_prefix 未能卸载，安装后可能出现两份并存"
-        fi
-    fi
-
-    local rc=0 attempted="$target"
-    dsh_install_version "$target" "$prefix" "$secs" || rc=$?
-
-    # 不再回滚到旧版本：装不上就如实报失败，等人工处理（npm 侧缓存/网络等）
-    if [ "$rc" -ne 0 ]; then
+    if ! install_npm_target dsh "$DSH_NPM_PACKAGE" "$mode" "$old_prefix" "$existing" \
+        dsh_install_version "$target" "$prefix" "$secs"; then
         failures=$((failures + 1))
-        log "!! dsh $target 安装失败(退出码 $rc)；未做版本回滚，保持现状"
+        log "!! dsh $target 安装或校验失败；未尝试安装其它版本"
         return 0
-    fi
-
-    # npm 偶发丢失 bin 链接：命令不在 PATH 就重装一次
-    if [ "$rc" -eq 0 ] && ! command -v dsh >/dev/null 2>&1; then
-        log "!! dsh 命令在安装后丢失，自动重装一次"
-        if ! dsh_install_version "$attempted" "$prefix" "$secs" || ! command -v dsh >/dev/null 2>&1; then
-            failures=$((failures + 1))
-            log "!! dsh 重装失败"
-            return 0
-        fi
-    fi
-
-    if [ "$mode" = takeover ]; then
-        takeover_cmd dsh "$existing"
     fi
 
     local after
@@ -1560,7 +1623,7 @@ ensure_dsh() {
     log "==> dsh 版本: ${before:-(未安装)} -> ${after:-(未知)}（命令 $(command -v dsh 2>/dev/null || echo 未找到)）"
 
     verify_tool_in_local dsh "$existing"
-    warn_shadow_copies dsh "$DSH_NPM_PACKAGE"
+    warn_shadow_copies dsh
 
     # 仅提示：dsh 装的是 latest，插件若还停留在旧 engines.dsh 由 runtime 段报错
     local pdir range=""
@@ -1572,7 +1635,7 @@ ensure_dsh() {
         log "!! 提示: 已装的 dsh ${after} 超出当前插件声明范围 ${range}，runtime 段需要适配或升级插件"
     fi
 
-    warn_engine_mismatch "$LOCAL_PREFIX/lib/node_modules/@deepseek-ai/dsh"
+    warn_engine_mismatch "$LOCAL_PREFIX/lib/node_modules/$DSH_NPM_PACKAGE"
 }
 
 # npm 对 engines 只 warn 不拦（2026-12-24：dsh 0.3.0-rc.4 要求 node ^24.22.3，
@@ -1649,20 +1712,23 @@ ensure_runtime_build_allowlist() {
 
 runtime_dir() {
     if [ -n "${DSH_MULTICA_RUNTIME:-}" ]; then
-        expand_home "$DSH_MULTICA_RUNTIME"
+        local override
+        override="$(expand_home "$DSH_MULTICA_RUNTIME")"
+        case "$override" in /*) printf '%s\n' "$override" ;; *) printf '%s/%s\n' "$PWD" "$override" ;; esac
         return 0
     fi
 
     local pkg="$HOME_DIR/.dsh/profiles/$MULTICA_PROFILE/package.json" dep=""
     if [ -f "$pkg" ]; then
         if command -v node >/dev/null 2>&1; then
-            dep="$(node -p "const p=require('$pkg'); const d=p.dependencies&&p.dependencies['@multica-ai/dsh-runtime']; (typeof d==='string'&&d.startsWith('link:'))?d.slice(5):''" 2>/dev/null)" || dep=""
+            dep="$(capture_base node -e 'const p=JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")); const d=p.dependencies?.["@multica-ai/dsh-runtime"]; if(typeof d==="string"&&d.startsWith("link:"))process.stdout.write(d.slice(5))' "$pkg" 2>/dev/null)" || dep=""
         fi
         if [ -z "$dep" ]; then
             dep="$(sed -n 's/.*"@multica-ai\/dsh-runtime"[[:space:]]*:[[:space:]]*"link:\([^"]*\)".*/\1/p' "$pkg" | head -n 1)"
         fi
         if [ -n "$dep" ]; then
-            expand_home "$dep"
+            dep="$(expand_home "$dep")"
+            case "$dep" in /*) printf '%s\n' "$dep" ;; *) printf '%s/%s\n' "$(dirname "$pkg")" "$dep" ;; esac
             return 0
         fi
     fi
@@ -1708,22 +1774,26 @@ ensure_pnpm_ready() {
                 COREPACK_NPM_REGISTRY="$NPM_REGISTRY" pnpm --version; then
             log "==> pnpm 预热完成"
         else
-            failures=$((failures + 1))
-            log "!! pnpm 预热失败（corepack 下载失败或超时），后续 pnpm 步骤可能失败"
+            log "!! pnpm 预热失败（corepack 下载失败或超时）"
+            return 1
         fi
         return 0
     fi
-    run_cmd 60 pnpm --version || log "!! pnpm --version 失败"
+    run_cmd 60 pnpm --version || { log "!! pnpm --version 失败"; return 1; }
 }
 
 # 读 pnpm store 路径：带超时并固定 corepack 的下载源。
 capture_pnpm_store() {
     [ "$DRY_RUN" = 1 ] && return 0
-    local out=""
-    # 注意：run_cmd 是 shell 函数，不能用 env 前缀调用；这里以临时环境变量传值。
-    out="$(COREPACK_ENABLE_DOWNLOAD_PROMPT=0 COREPACK_NPM_REGISTRY="$NPM_REGISTRY" \
-        run_cmd 120 pnpm store path 2>&1 | tail -n 1)"
-    printf '%s\n' "$out"
+    local out result rc=0
+    out="$(mktemp "${TMPDIR:-/tmp}/awu-store.XXXXXX")" || return 1
+    timed_exec 120 env COREPACK_ENABLE_DOWNLOAD_PROMPT=0 \
+        COREPACK_NPM_REGISTRY="$NPM_REGISTRY" pnpm store path >"$out" 2>/dev/null || rc=$?
+    result="$(<"$out")"
+    rm -f "$out"
+    [ "$rc" -eq 0 ] || return 1
+    # stdout 必须只包含一个绝对路径，不能把警告、stderr 或失败当作路径。
+    case "$result" in *$'\n'*) return 1 ;; /*) printf '%s\n' "$result" ;; *) return 1 ;; esac
 }
 
 # profile 的 node_modules 绑定创建它时的 pnpm store 大版本；
@@ -1754,19 +1824,14 @@ ensure_profile_store() {
     [ -f "$modules" ] || return 0
     command -v pnpm >/dev/null 2>&1 || return 0
 
-    # 依赖已就绪时不会走 install 分支，但这里仍要读 store 路径——若 pnpm 是
-    # corepack shim 且未预热，这一步就是那个静默下载点，所以先确保就绪。
-    ensure_pnpm_ready
-
     old_store="$(expand_home "$(yaml_value "$modules" storeDir)")"
     old_pm="$(yaml_value "$modules" packageManager)"
-    # 必须带超时：corepack shim 首次调用会静默下载，这里曾卡过 6 分 34 秒
-    cur_store="$(expand_home "$(capture_pnpm_store | tail -n 1)")"
-
-    if [ -z "$old_store" ] || [ -z "$cur_store" ]; then
-        log "==> 无法判定 profile 的 pnpm store（已用=${old_store:-未知}，当前=${cur_store:-未知}），跳过检测"
+    # 在同一个 profile cwd 探测和修复，使用相同的 Corepack 项目配置。
+    if [ -z "$old_store" ] || ! cur_store="$(cd "$dir" && capture_pnpm_store)"; then
+        log "!! 无法可靠判定 profile 的 pnpm store，跳过自动重建"
         return 0
     fi
+    case "$old_store" in /*) ;; *) old_store="$dir/$old_store" ;; esac
 
     old_store="$(normalize_dir "$old_store")"
     cur_store="$(normalize_dir "$cur_store")"
@@ -1786,8 +1851,8 @@ ensure_profile_store() {
     if ( cd "$dir" && run_cmd 600 env CI=true pnpm install --no-lockfile ); then
         log "==> profile 依赖链接已重建"
     else
-        failures=$((failures + 1))
-        log "!! profile 依赖重建失败，dsh plugin add 可能失败"
+        log "!! profile 依赖重建失败，跳过本轮 dsh plugin add"
+        return 1
     fi
 }
 
@@ -1816,24 +1881,28 @@ ensure_runtime() {
         fi
     fi
 
-    local has_deps=0 has_dist=0 stale=0
+    local has_deps=0 has_dist=0 stale=0 input build_t type_t
     [ -d "$dir/node_modules" ] && has_deps=1
-    if [ -d "$dir/dist" ] && [ -n "$(ls -A "$dir/dist" 2>/dev/null)" ]; then
+    if [ -s "$dir/dist/index.js" ] && [ -s "$dir/dist/index.d.ts" ]; then
         has_dist=1
     fi
     if [ "$has_dist" = 1 ]; then
-        local src_t dist_t
-        src_t="$(dir_newest "$dir/src")"
-        dist_t="$(dir_newest "$dir/dist")"
-        if [ "${src_t:-0}" -gt "${dist_t:-0}" ] 2>/dev/null; then
-            stale=1
-        fi
+        build_t="$(file_mtime "$dir/dist/index.js")"
+        type_t="$(file_mtime "$dir/dist/index.d.ts")"
+        [ "$type_t" -ge "$build_t" ] || build_t="$type_t"
+        [ "$(dir_newest "$dir/src")" -le "$build_t" ] || stale=1
+        for input in package.json pnpm-lock.yaml pnpm-workspace.yaml .npmrc tsconfig.json tsconfig.build.json cordis.patch.yml; do
+            if [ "$dir/$input" -nt "$dir/dist/index.js" ] || [ "$dir/$input" -nt "$dir/dist/index.d.ts" ]; then
+                stale=1
+                break
+            fi
+        done
     fi
 
     local deps_txt="无" dist_txt="无" stale_txt=""
     [ "$has_deps" = 1 ] && deps_txt="有"
     [ "$has_dist" = 1 ] && dist_txt="有"
-    [ "$stale" = 1 ] && stale_txt="（src 比 dist 新）"
+    [ "$stale" = 1 ] && stale_txt="（源码或构建配置有更新）"
     log "    状态: node_modules=${deps_txt}，dist=$dist_txt$stale_txt"
 
     local need=0
@@ -1847,7 +1916,7 @@ ensure_runtime() {
             return 0
         fi
         # corepack shim 首次调用会静默下载（无日志、无超时），先预热一次
-        ensure_pnpm_ready
+        ( cd "$dir" && ensure_pnpm_ready ) || { failures=$((failures + 1)); return 0; }
         # pnpm 10+ 会拦住依赖的构建脚本；不先放行，install 会以
         # ERR_PNPM_IGNORED_BUILDS 失败（pnpm 11 实测退出码 1）
         ensure_runtime_build_allowlist "$dir"
@@ -1868,6 +1937,11 @@ ensure_runtime() {
             log "!! pnpm check 失败"
             return 0
         fi
+        if [ ! -s "$dir/dist/index.js" ] || [ ! -s "$dir/dist/index.d.ts" ]; then
+            failures=$((failures + 1))
+            log "!! pnpm check 后仍缺少 runtime 入口产物，跳过注册"
+            return 0
+        fi
     else
         log "==> 依赖与 dist 已就绪，跳过 install/check"
     fi
@@ -1882,7 +1956,10 @@ ensure_runtime() {
     fi
 
     # 插件注册前先确保 profile 的 pnpm store 与当前 pnpm 匹配
-    ensure_profile_store
+    if ! ensure_profile_store; then
+        failures=$((failures + 1))
+        return 0
+    fi
 
     # run_cmd 已把输出 tee 进总日志，这里只需在失败时回看尾部判断原因
     # 传 link: 前缀而不是裸路径：profile 的 package.json 里记录的是
@@ -1906,6 +1983,7 @@ ensure_runtime() {
             log "    拒装原因: dsh $cur 与插件版本不兼容${req:+（${req}）}"
             log "    处理: 适配并升级插件到 latest；不建议 allow-version 绕过（可能崩溃或丢数据）"
         fi
+        return 0
     fi
 
     # 冒烟：--list-models 走完整 loader，能捕获 --probe 漏掉的加载失败
@@ -1926,7 +2004,7 @@ ensure_runtime() {
         local_agent="$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$agent_pkg" | head -n 1)"
         [ -n "$local_agent" ] || local_agent="未知"
     fi
-    log "   诊断: 全局 dsh=$(dsh --version 2>/dev/null | head -n 1) / 本地 dsh-agent=$local_agent" \
+    log "   诊断: 全局 dsh=$(tool_version dsh) / 本地 dsh-agent=$local_agent" \
         "（插件 peer 范围 ${range}；两者不在同一频道时需调整 dsh 版本或插件版本）"
 }
 
@@ -1947,9 +2025,7 @@ ensure_runtime() {
 OPENCLAW_NPM_PACKAGE="${OPENCLAW_NPM_PACKAGE:-openclaw}"
 
 openclaw_version() {
-    local bin
-    bin="$(command -v openclaw 2>/dev/null)" || return 0
-    "$bin" --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?' | head -n 1
+    tool_version openclaw | grep -oE '[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?' | head -n 1
 }
 
 # npm 安装/重装 openclaw 到 prefix（放行 postinstall）
@@ -1966,7 +2042,7 @@ openclaw_self_update() {
     local secs="$1" prefix="$2"
     retry_net "$secs" "openclaw update" \
         env npm_config_prefix="$prefix" npm_config_registry="$NPM_REGISTRY" \
-        openclaw update --yes --json
+        "$LOCAL_BIN/openclaw" update --yes --json
 }
 
 ensure_openclaw() {
@@ -2003,47 +2079,32 @@ ensure_openclaw() {
         return 0
     fi
 
-    # 缺失或装在别处：先归位到 ~/.local（与其他 agent 一样只保留一份）
+    # 缺失或装在别处：先安装并验证本地目标，再处理原位置。
     if [ "$mode" != local ]; then
-        if [ "$mode" = migrate ] && [ -n "$old_prefix" ]; then
-            if uninstall_npm_pkg "$OPENCLAW_NPM_PACKAGE" "$old_prefix"; then
-                log "==> 已从 $old_prefix 卸载 $OPENCLAW_NPM_PACKAGE"
-            else
-                log "!! 旧位置 $old_prefix 未能卸载，安装后可能出现两份并存"
-            fi
-        fi
-        if ! openclaw_npm_install "$secs" "$prefix"; then
+        if ! install_npm_target openclaw "$OPENCLAW_NPM_PACKAGE" "$mode" "$old_prefix" "$existing" \
+            openclaw_npm_install "$secs" "$prefix"; then
             failures=$((failures + 1))
             log "!! openclaw 安装失败"
             return 0
         fi
-        # 旧位置不是 npm 管理的（standalone/brew 单文件）：把旧命令路径改指向新装 bin
-        if [ "$mode" = migrate ] && [ -z "$old_prefix" ]; then
-            takeover_cmd openclaw "$existing"
-        fi
     fi
 
-    # 让 shell 内 command -v 命中 ~/.local 里的那份
-    case ":$PATH:" in
-        "$LOCAL_BIN:"*) ;;
-        *) PATH="$LOCAL_BIN:$PATH" ;;
-    esac
-    export PATH
-
-    if ! command -v openclaw >/dev/null 2>&1; then
+    if [ ! -x "$LOCAL_BIN/openclaw" ]; then
         failures=$((failures + 1))
         log "!! openclaw 安装后不在 PATH 上"
         return 0
     fi
 
     # 自带 update：升级 CLI（并完成插件/gateway 收尾）
-    if openclaw update --help >/dev/null 2>&1; then
+    if run_cmd 30 "$LOCAL_BIN/openclaw" update --help >/dev/null 2>&1; then
         if ! openclaw_self_update "$secs" "$prefix"; then
             log "!! openclaw update 失败，改用 npm 重装到 ${prefix}"
             if openclaw_npm_install "$secs" "$prefix"; then
                 log "==> npm 已重装 openclaw，再试一次自带 update"
-                openclaw_self_update "$secs" "$prefix" || \
+                if ! openclaw_self_update "$secs" "$prefix"; then
+                    failures=$((failures + 1))
                     log "!! openclaw update 仍失败：CLI 可能是新版但后置检查未完成"
+                fi
             else
                 failures=$((failures + 1))
                 log "!! openclaw 重装失败"
@@ -2053,8 +2114,10 @@ ensure_openclaw() {
     else
         log "==> 当前 openclaw 不支持 update 子命令，改用 npm 安装 latest"
         if openclaw_npm_install "$secs" "$prefix"; then
-            openclaw_self_update "$secs" "$prefix" || \
+            if ! openclaw_self_update "$secs" "$prefix"; then
+                failures=$((failures + 1))
                 log "!! openclaw update 仍不可用，跳过 CLI 自带升级"
+            fi
         else
             failures=$((failures + 1))
             log "!! openclaw 更新失败"
@@ -2062,11 +2125,13 @@ ensure_openclaw() {
         fi
     fi
 
+    verify_npm_target openclaw || { failures=$((failures + 1)); return 0; }
     local after
     after="$(openclaw_version)"
     log "==> openclaw 版本: ${before:-(未安装)} -> ${after:-(未知)}（命令 $(command -v openclaw 2>/dev/null || echo 未找到)）"
 
     verify_tool_in_local openclaw "$existing"
+    warn_shadow_copies openclaw
 }
 
 # ---------------------------------------------------------------------------
@@ -2085,17 +2150,17 @@ HERMES_HOME="${HERMES_HOME:-$HOME_DIR/.hermes}"
 HERMES_INSTALL_URL="${HERMES_INSTALL_URL:-https://hermesagent.com/install.sh}"
 
 hermes_version() {
-    local bin
-    bin="$(command -v hermes 2>/dev/null)" || return 0
-    "$bin" --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?' | head -n 1
+    tool_version hermes | grep -oE '[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?' | head -n 1
 }
 
 # 官方安装器：缺失即装，也用于 update 失败后的回退/修复。
 hermes_run_installer() {
     local secs="$1"
+    # 必须开 pipefail：管道退出码默认取最后一个命令（bash），curl 失败时
+    # 右侧 bash 读到空脚本仍退出 0，会把「下载失败」误记成安装成功。
     retry_net "$secs" "hermes install.sh" \
         env HERMES_HOME="$HERMES_HOME" \
-        bash -c "curl -fsSL $HERMES_INSTALL_URL | bash -s -- --non-interactive"
+        bash -c 'set -o pipefail; curl -fsSL -- "$1" | bash -s -- --non-interactive' bash "$HERMES_INSTALL_URL"
 }
 
 # 自带 update：非交互升级源码检出、依赖与启动器。
@@ -2129,7 +2194,7 @@ ensure_hermes() {
 
     # 已有安装：优先自带 update；不支持或失败则回退官方安装器修复。
     if [ -n "$existing" ]; then
-        if hermes update --help >/dev/null 2>&1; then
+        if capture_base hermes update --help >/dev/null; then
             if ! hermes_self_update "$secs"; then
                 log "!! hermes update 失败，改用官方安装器修复/更新"
                 if ! hermes_run_installer "$secs"; then
@@ -2155,7 +2220,7 @@ ensure_hermes() {
     fi
 
     # 官方安装器把启动器发布到 ~/.local/bin；确保本脚本命中那一份
-    case ":$PATH:" in
+    case "$PATH:" in
         "$LOCAL_BIN:"*) ;;
         *) PATH="$LOCAL_BIN:$PATH" ;;
     esac
@@ -2178,6 +2243,7 @@ ensure_hermes() {
     log "==> hermes 版本: ${before:-(未安装)} -> ${after:-(未知)}（命令 $(command -v hermes 2>/dev/null || echo 未找到)）"
 
     verify_tool_in_local hermes "$existing"
+    warn_shadow_copies hermes
 }
 
 # ---------------------------------------------------------------------------
@@ -2199,9 +2265,7 @@ ensure_hermes() {
 LARK_CLI_NPM_PACKAGE="${LARK_CLI_NPM_PACKAGE:-@larksuite/cli}"
 
 lark_cli_version() {
-    local bin
-    bin="$(command -v lark-cli 2>/dev/null)" || return 0
-    "$bin" --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?' | head -n 1
+    tool_version lark-cli | grep -oE '[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?' | head -n 1
 }
 
 # npm 安装/重装 lark-cli 到 prefix（放行 postinstall 下载原生二进制）
@@ -2219,7 +2283,7 @@ lark_cli_self_update() {
     local secs="$1" prefix="$2"
     retry_net "$secs" "lark-cli update" \
         env npm_config_prefix="$prefix" npm_config_registry="$NPM_REGISTRY" \
-        lark-cli update --json
+        "$LOCAL_BIN/lark-cli" update --json
 }
 
 ensure_lark() {
@@ -2256,47 +2320,32 @@ ensure_lark() {
         return 0
     fi
 
-    # 缺失或装在别处：先归位到 ~/.local（与其他 agent 一样只保留一份）
+    # 缺失或装在别处：先安装并验证本地目标，再处理原位置。
     if [ "$mode" != local ]; then
-        if [ "$mode" = migrate ] && [ -n "$old_prefix" ]; then
-            if uninstall_npm_pkg "$LARK_CLI_NPM_PACKAGE" "$old_prefix"; then
-                log "==> 已从 $old_prefix 卸载 $LARK_CLI_NPM_PACKAGE"
-            else
-                log "!! 旧位置 $old_prefix 未能卸载，安装后可能出现两份并存"
-            fi
-        fi
-        if ! lark_npm_install "$secs" "$prefix"; then
+        if ! install_npm_target lark-cli "$LARK_CLI_NPM_PACKAGE" "$mode" "$old_prefix" "$existing" \
+            lark_npm_install "$secs" "$prefix"; then
             failures=$((failures + 1))
             log "!! lark-cli 安装失败"
             return 0
         fi
-        # 旧位置不是 npm 管理的（standalone/brew 单文件）：把旧命令路径改指向新装 bin
-        if [ "$mode" = migrate ] && [ -z "$old_prefix" ]; then
-            takeover_cmd lark-cli "$existing"
-        fi
     fi
 
-    # 让 shell 内 command -v 命中 ~/.local 里的那份
-    case ":$PATH:" in
-        "$LOCAL_BIN:"*) ;;
-        *) PATH="$LOCAL_BIN:$PATH" ;;
-    esac
-    export PATH
-
-    if ! command -v lark-cli >/dev/null 2>&1; then
+    if [ ! -x "$LOCAL_BIN/lark-cli" ]; then
         failures=$((failures + 1))
         log "!! lark-cli 安装后不在 PATH 上"
         return 0
     fi
 
     # 自带 update：升级 CLI + 同步 managed Skills
-    if lark-cli update --help >/dev/null 2>&1; then
+    if run_cmd 30 "$LOCAL_BIN/lark-cli" update --help >/dev/null 2>&1; then
         if ! lark_cli_self_update "$secs" "$prefix"; then
             log "!! lark-cli update 失败，改用 npm 重装到 ${prefix}"
             if lark_npm_install "$secs" "$prefix"; then
                 log "==> npm 已重装 lark-cli，再试一次自带 update 同步 skills"
-                lark_cli_self_update "$secs" "$prefix" || \
+                if ! lark_cli_self_update "$secs" "$prefix"; then
+                    failures=$((failures + 1))
                     log "!! lark-cli update 仍失败：CLI 可能是新版但 skills 未同步"
+                fi
             else
                 failures=$((failures + 1))
                 log "!! lark-cli 重装失败"
@@ -2306,8 +2355,10 @@ ensure_lark() {
     else
         log "==> 当前 lark-cli 不支持 update 子命令，改用 npm 安装 latest"
         if lark_npm_install "$secs" "$prefix"; then
-            lark_cli_self_update "$secs" "$prefix" || \
+            if ! lark_cli_self_update "$secs" "$prefix"; then
+                failures=$((failures + 1))
                 log "!! lark-cli update 仍不可用，跳过 skills 同步"
+            fi
         else
             failures=$((failures + 1))
             log "!! lark-cli 更新失败"
@@ -2315,6 +2366,7 @@ ensure_lark() {
         fi
     fi
 
+    verify_npm_target lark-cli || { failures=$((failures + 1)); return 0; }
     local after
     after="$(lark_cli_version)"
     log "==> lark-cli 版本: ${before:-(未安装)} -> ${after:-(未知)}（命令 $(command -v lark-cli 2>/dev/null || echo 未找到)）"
@@ -2322,7 +2374,7 @@ ensure_lark() {
     verify_tool_in_local lark-cli "$existing"
     # 实测 /usr/local 那份 owner 为 nobody、自动卸载不了，只靠 verify_tool_in_local
     # （脚本内已把 ~/.local 前置）会误报成功——用户的 shell 仍命中旧版。
-    warn_shadow_copies lark-cli "$LARK_CLI_NPM_PACKAGE"
+    warn_shadow_copies lark-cli
 }
 
 # ---------------------------------------------------------------------------
@@ -2359,7 +2411,7 @@ multica_bin_on_path() {
 # 老版本没有 update 子命令时不能盲试（会以 unknown command 失败并浪费一次网络）。
 multica_update_supported() {
     command -v multica >/dev/null 2>&1 || return 1
-    multica update --help >/dev/null 2>&1
+    capture_base multica update --help >/dev/null
 }
 
 # 原地升级。成功返回 0；失败返回非 0，由调用方决定是否回退安装器。
@@ -2404,9 +2456,10 @@ run_multica_installer() {
     fi
     multica_bin_on_path
     # 管道右侧的 bash 继承父进程环境，因此 MULTICA_BIN_DIR 会一路传到安装器里。
+    # 开 pipefail，避免 curl 下载失败被管道右侧的 bash 退出码掩盖。
     retry_net 900 "multica install.sh" \
         env MULTICA_BIN_DIR="$MULTICA_BIN_DIR" \
-        bash -c "curl -fsSL $MULTICA_INSTALL_SH | bash"
+        bash -c "set -o pipefail; curl -fsSL $MULTICA_INSTALL_SH | bash"
 }
 
 daemon_running() {
@@ -2521,8 +2574,13 @@ restart_multica_daemon() {
     fi
 
     local status_out status_rc
-    status_out="$(capture_base multica daemon status)"
+    status_out="$(capture_base_for 5 multica daemon status 2>&1)"
     status_rc=$?
+    if [ "$status_rc" -eq 124 ] || [ "$status_rc" -eq 137 ]; then
+        failures=$((failures + 1))
+        log "!! 无法确定 daemon 状态（探测超时），不执行启动或重启"
+        return 0
+    fi
 
     # run_cmd 已经用 env -u 清掉了代理变量：daemon 是长驻进程，
     # 继承 http_proxy/all_proxy 会把它传给之后每个 agent 子进程（2026-09-23 教训）。
@@ -2542,13 +2600,24 @@ restart_multica_daemon() {
         fi
     fi
 
-    # 重启后校验：装了的 agent 必须在 daemon 的 Agents 列表里，否则说明 PATH 有缺陷
     [ "$DRY_RUN" = 1 ] && return 0
-    sleep 2
-    local agents_line want
-    agents_line="$(capture_base multica daemon status | sed -n 's/^[[:space:]]*//; /^[Aa]gents:/p' | head -n 1)"
-    log "    daemon 已注册 agents: ${agents_line:-（读不到 status）}"
-    # status 没给出 Agents 行时只提示，不判失败：不同 multica 版本的表格式可能不同
+    local attempts=0 agents_line want
+    while [ "$attempts" -lt 4 ]; do
+        [ "$attempts" -eq 0 ] || sleep 1
+        status_out="$(capture_base_for 5 multica daemon status 2>&1)"
+        status_rc=$?
+        if daemon_running "$status_out" "$status_rc"; then
+            break
+        fi
+        attempts=$((attempts + 1))
+    done
+    if [ "$attempts" -ge 4 ]; then
+        failures=$((failures + 1))
+        log "!! daemon 收尾后未通过健康检查（status=${status_rc}）：${status_out:-无输出}"
+        return 0
+    fi
+    agents_line="$(printf '%s\n' "$status_out" | sed -n 's/^[[:space:]]*//; /^[Aa]gents:/p' | head -n 1)"
+    log "    daemon 已运行；注册列表: ${agents_line:-（当前版本未输出 Agents 行）}"
     [ -n "$agents_line" ] || return 0
     for want in $SELECTED_AGENTS; do
         if command -v "$want" >/dev/null 2>&1 && ! printf '%s' "$agents_line" | grep -qw "$want"; then
@@ -2562,15 +2631,60 @@ restart_multica_daemon() {
 # main
 # ---------------------------------------------------------------------------
 
-main() {
+preview_npm_tool() {
+    local name="$1" spec="$2" workflow="${3:-}"
+    decide_install_plan "$name"
+    if [ "$PLAN_MODE" != local ] || [ -z "$workflow" ]; then
+        log "[dry-run] $name ($PLAN_MODE): npm install -g $spec --registry=$NPM_REGISTRY --prefix=${PLAN_PREFIX}；校验 $LOCAL_BIN/$name --version"
+        if [ "$PLAN_MODE" = migrate ]; then
+            log "[dry-run] 校验通过后处理旧路径: $PLAN_EXISTING${PLAN_OLD_PREFIX:+（npm prefix: ${PLAN_OLD_PREFIX}）}"
+        fi
+    fi
+    [ -z "$workflow" ] || log "[dry-run] ${workflow}；需要时用 npm 安装 $spec 到 $PLAN_PREFIX"
+}
+
+preview_updates() {
+    local t
+    for t in $NPM_AGENT_TOOLS; do
+        tool_selected "$t" || continue
+        case "$t" in
+            reasonix) preview_npm_tool reasonix reasonix ;;
+            codex) preview_npm_tool codex @openai/codex ;;
+            claude) preview_npm_tool claude @anthropic-ai/claude-code ;;
+            dsh) preview_npm_tool dsh "$DSH_NPM_PACKAGE@${DSH_VERSION:-$DSH_VERSION_TAG}" ;;
+        esac
+    done
+    if stage_selected runtime; then
+        log "[dry-run] runtime: 检查本地源码及依赖，按需 clone/安装/构建；注册 $MULTICA_PROFILE 并冒烟"
+    fi
+    if stage_selected openclaw; then
+        preview_npm_tool openclaw "$OPENCLAW_NPM_PACKAGE@latest" "$LOCAL_BIN/openclaw update --yes --json"
+    fi
+    if stage_selected hermes; then
+        log "[dry-run] hermes: 优先 hermes update --yes，缺失或失败时用官方安装器（HERMES_HOME=${HERMES_HOME}）"
+    fi
+    if stage_selected lark; then
+        preview_npm_tool lark-cli "$LARK_CLI_NPM_PACKAGE@latest" "$LOCAL_BIN/lark-cli update --json"
+    fi
+    if stage_selected multica; then
+        log "[dry-run] multica: 优先原地 update，缺失或失败时用官方安装器（落点 ${MULTICA_BIN_DIR}）"
+    fi
+    if stage_selected multica || command -v multica >/dev/null 2>&1; then
+        log "[dry-run] 更新全部通过后，才检查并启动或重启 multica daemon"
+    fi
+    log "==> 预览完成；未运行安装、查询 registry 或写入文件"
+}
+
+main() (
     parse_args "$@"
     if [ "$SHOW_HELP" = 1 ]; then
         usage
         return 0
     fi
-
-    mkdir -p "$LOG_DIR" 2>/dev/null || true
-    : >>"$LOG_FILE" 2>/dev/null || true
+    if [ "$PARSE_ERROR" = 1 ]; then
+        log "!! 参数无效，已中止（使用 --help 查看用法）"
+        return 1
+    fi
 
     log "========== agent-weekly-update (bash) 开始 =========="
     local argdesc=""
@@ -2585,6 +2699,22 @@ main() {
         return 1
     fi
     log "==> 本轮更新 agents: ${SELECTED_AGENTS}${SELECTED_STAGES:+（附加阶段: ${SELECTED_STAGES}）}"
+    if [ -z "$SELECTED_AGENTS$SELECTED_STAGES" ]; then
+        log "==> 没有可更新的工具，跳过所有操作"
+        return 0
+    fi
+    # 预览不进入 apply：不创建安装目录、日志或锁，也不运行第三方探针。
+    if [ "$DRY_RUN" = 1 ]; then
+        PATH="$LOCAL_BIN:$PATH" preview_updates
+        return 0
+    fi
+    local lock="$LOG_DIR/weekly-update.lock"
+    if ! mkdir -p "$LOG_DIR" || ! mkdir "$lock" 2>/dev/null; then
+        log "!! 无法获取运行锁 ${lock}；如有其它更新正在执行，请等待它结束"
+        return 1
+    fi
+    trap 'rmdir "$lock" 2>/dev/null || true' EXIT
+    log_writes=1
 
     # 始终把 ~/.local/bin 放到 PATH 最前：即使它已经出现在 PATH 靠后的位置
     # （常见于交互 shell），也要让脚本内命中并更新 ~/.local 里的那一份。
@@ -2609,7 +2739,7 @@ main() {
     export COREPACK_ENABLE_DOWNLOAD_PROMPT=0
     export COREPACK_NPM_REGISTRY="$NPM_REGISTRY"
 
-    local t
+    local t prior dsh_failed=0
     for t in $NPM_AGENT_TOOLS; do
         tool_selected "$t" || continue
         case "$t" in
@@ -2620,18 +2750,34 @@ main() {
             # not installed）。所以必须显式 --allow-scripts。
             claude) ensure_npm_tool claude @anthropic-ai/claude-code 600 @anthropic-ai/claude-code ;;
             # dsh 单独走 ensure_dsh：直接装 latest，并带安装方式迁移与自检
-            dsh) ensure_dsh ;;
+            dsh)
+                prior="$failures"
+                ensure_dsh
+                if [ "$failures" -ne "$prior" ] || ! command -v npm >/dev/null 2>&1; then
+                    dsh_failed=1
+                fi
+                ;;
         esac
     done
 
-    stage_selected runtime && ensure_runtime
+    if stage_selected runtime; then
+        if [ "$dsh_failed" = 1 ]; then
+            log "!! dsh 阶段失败，跳过依赖它的 runtime 阶段"
+        else
+            ensure_runtime
+        fi
+    fi
     stage_selected openclaw && ensure_openclaw
     stage_selected hermes && ensure_hermes
     stage_selected lark && ensure_lark
     stage_selected multica && ensure_multica
 
     # 所有 agent 更新完再统一重启一次 daemon（不再在每个阶段里各自 restart）
-    restart_multica_daemon
+    if [ "$failures" -eq 0 ]; then
+        restart_multica_daemon
+    else
+        log "!! 更新阶段失败，不启动或重启 daemon"
+    fi
 
     if [ "$failures" -gt 0 ]; then
         log "==> 本轮完成，有 $failures 个步骤失败"
@@ -2639,7 +2785,7 @@ main() {
     fi
     log "==> 本轮完成，全部成功"
     return 0
-}
+)
 
 # 直接执行时运行 main；被 source 时只暴露函数（便于测试与复用）
 if [ "${BASH_SOURCE[0]:-$0}" = "$0" ]; then

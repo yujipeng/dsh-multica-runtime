@@ -78,19 +78,21 @@ else
 fi
 
 echo "== 内嵌解析器与源文件一致 =="
-node tools/embed-resolver.mjs >/dev/null 2>&1
-if git diff --quiet -- agent-weekly-update.sh agent-weekly-update.mjs 2>/dev/null; then
+check_embedded_resolver() (
+    tmp="$(mktemp -d "${TMPDIR:-/tmp}/awu-embed.XXXXXX")" || exit 1
+    trap 'rm -rf "$tmp"' EXIT
+    mkdir -p "$tmp/before" "$tmp/generated/tools" || exit 1
+    cp agent-weekly-update.sh agent-weekly-update.mjs "$tmp/before/" || exit 1
+    cp "$tmp/before/"* "$tmp/generated/" || exit 1
+    cp tools/embed-resolver.mjs tools/dsh-version-resolver.cjs "$tmp/generated/tools/" || exit 1
+    node "$tmp/generated/tools/embed-resolver.mjs" >/dev/null || exit 1
+    cmp -s "$tmp/before/agent-weekly-update.sh" "$tmp/generated/agent-weekly-update.sh" &&
+        cmp -s "$tmp/before/agent-weekly-update.mjs" "$tmp/generated/agent-weekly-update.mjs"
+)
+if check_embedded_resolver; then
     ok "内嵌区与 tools/dsh-version-resolver.cjs 同步"
 else
-    # 仓库不是 git 时退化：直接再跑一次生成，看是否有变化
-    before="$(cksum agent-weekly-update.sh agent-weekly-update.mjs | awk '{print $1}' | tr '\n' ' ')"
-    node tools/embed-resolver.mjs >/dev/null 2>&1
-    after="$(cksum agent-weekly-update.sh agent-weekly-update.mjs | awk '{print $1}' | tr '\n' ' ')"
-    if [ "$before" = "$after" ]; then
-        ok "内嵌区与源文件同步（幂等）"
-    else
-        bad "内嵌区与 tools/dsh-version-resolver.cjs 不同步，请跑 node tools/embed-resolver.mjs"
-    fi
+    bad "内嵌区与 tools/dsh-version-resolver.cjs 不同步，请跑 node tools/embed-resolver.mjs"
 fi
 
 echo "== 关键能力存在 =="
@@ -325,79 +327,7 @@ PY
     fi
 done
 
-echo "== agent 一律装到 ~/.local =="
-# 2026-12-15 用户要求：reasonix/codex/claude/dsh 必须全部装在 ~/.local；
-# 装在别处的要先卸载再重装。多份并存时 PATH 顺序决定「谁在跑」，
-# 实测 /opt/homebrew/bin 排在 ~/.local/bin 之前，导致新版装上却不生效。
-for pair in "agent-weekly-update.sh:bash" "agent-weekly-update.mjs:mjs"; do
-    f="${pair%%:*}"
-    label="${pair##*:}"
-    if grep -qE "mode: 'migrate'|PLAN_MODE=migrate|mode='migrate'" "$f" 2>/dev/null; then
-        ok "$label: 有 migrate 迁移模式"
-    else
-        bad "$label: 缺少 migrate 模式（装在别处时不会迁到 ~/.local）"
-    fi
-    if grep -qE 'npm uninstall -g|uninstallNpmPkg|uninstall_npm_pkg' "$f" 2>/dev/null; then
-        ok "$label: 迁移前卸载旧位置"
-    else
-        bad "$label: 迁移前未卸载旧位置"
-    fi
-    if python3 - "$f" <<'PY'
-import re, sys
-src = open(sys.argv[1], encoding='utf-8').read()
-# bash 定义: verify_tool_in_local() {   mjs 定义: function verifyToolInLocal(
-defs = [m.start() for m in re.finditer(
-    r'(?:^verify_tool_in_local\(\)\s*\{|^function verifyToolInLocal\s*\()', src, re.M)]
-if not defs:
-    sys.exit(1)
-# 调用点：排除定义那一行
-calls = 0
-for line in src.split('\n'):
-    st = line.strip()
-    if re.match(r'verify_tool_in_local ', st) or re.match(r'^verifyToolInLocal\(', st):
-        calls += 1
-sys.exit(0 if calls > 0 else 1)
-PY
-    then
-        ok "$label: 安装后校验落在 ~/.local"
-    else
-        bad "$label: 缺少 ~/.local 落点校验（或有定义无调用）"
-    fi
-    # 非 npm 安装（standalone/brew）没有 --prefix 可卸，必须接管旧命令路径
-    if python3 - "$f" <<'PY'
-import re, sys
-src = open(sys.argv[1], encoding='utf-8').read()
-lines = src.split('\n')
-ok = False
-for i, line in enumerate(lines):
-    # 找到「migrate + oldPrefix 为空」这个条件
-    flat = line.replace('"', '').replace("'", '')
-    is_migrate = 'migrate' in flat and ('old_prefix' in flat or 'oldPrefix' in flat)
-    if not is_migrate:
-        continue
-    has_neg = ('-z $old_prefix' in flat.replace(' ', ' ')
-               or '!plan.oldPrefix' in flat.replace(' ', ''))
-    if not has_neg:
-        continue
-    # 该条件之后 8 行内必须出现 takeover
-    window = '\n'.join(lines[i:i + 8])
-    if 'takeover_cmd' in window or 'takeoverCommand' in window:
-        ok = True
-        break
-sys.exit(0 if ok else 1)
-PY
-    then
-        ok "$label: 非 npm 安装迁移时接管旧路径"
-    else
-        bad "$label: 非 npm 安装（standalone）迁移后未接管旧命令"
-    fi
-    # 不允许再出现「跟着原 prefix 原地升级」
-    if grep -qE "PLAN_MODE=in-place|mode: 'in-place'" "$f" 2>/dev/null; then
-        bad "$label: 仍有 in-place（会跟着旧 prefix 升级，违反统一 ~/.local）"
-    else
-        ok "$label: 已移除 in-place 旧 prefix 分支"
-    fi
-done
+# 安装位置、同路径冲突、迁移顺序和旧命令保留由 migration.test.mjs 通过两个入口验证。
 
 echo "== 2026-12-24 排查回填：本地错误不重试代理 / 副本并存 / engines / corepack =="
 # 这一轮排查的五个坑，每个都必须有对应实装，否则会悄悄退回去：
@@ -416,12 +346,6 @@ for pair in "agent-weekly-update.sh:bash" "agent-weekly-update.mjs:mjs"; do
     else
         bad "$label: 未说明 EEXIST 属于本地问题"
     fi
-    check_has "$f" 'stash_conflicting_bin\|stashConflictingBin' \
-        "$label: 安装前挪开同路径旧命令"
-    check_has "$f" 'restore_stashed_bin\|restoreStashedBin' \
-        "$label: 安装失败还原旧命令"
-    check_has "$f" 'cleanup_legacy_install\|cleanupLegacyInstall' \
-        "$label: 清理旧独立安装目录"
     check_has "$f" 'warn_shadow_copies\|warnShadowCopies' \
         "$label: 检测 PATH 上的并存副本"
     check_has "$f" 'warn_engine_mismatch\|warnEngineMismatch' \
@@ -436,29 +360,6 @@ for pair in "agent-weekly-update.sh:bash" "agent-weekly-update.mjs:mjs"; do
         bad "$label: plugin add 仍传裸路径（pnpm 会改写 link: 条目）"
     fi
 done
-
-# stash 必须在 install 之前、takeover 之前：否则 EEXIST 死锁依旧
-if python3 - agent-weekly-update.sh agent-weekly-update.mjs <<'PY'
-import re, sys
-for path in sys.argv[1:]:
-    src = open(path, encoding='utf-8').read()
-    i_stash = max(src.find('stash_conflicting_bin "$name"'),
-                  src.find('stashConflictingBin(tool.name'))
-    i_install = max(src.find('npm_install "$pkg" "$prefix"'),
-                    src.find('let result = await install(prefix)'))
-    i_takeover = max(src.find('takeover_cmd "$name" "$existing"'),
-                     src.find('takeoverCommand(tool.name, plan.existing)'))
-    if i_stash < 0 or i_install < 0 or i_takeover < 0:
-        sys.exit(1)
-    if not (i_stash < i_install < i_takeover):
-        sys.exit(1)
-sys.exit(0)
-PY
-then
-    ok "stash 先于 install、install 先于 takeover"
-else
-    bad "stash/install/takeover 顺序不对（EEXIST 死锁仍会复现）"
-fi
 
 # 非网络错误必须提前 return，不能走进代理重试
 if python3 - agent-weekly-update.sh agent-weekly-update.mjs <<'PY'
@@ -512,12 +413,6 @@ for pair in "agent-weekly-update.sh:bash" "agent-weekly-update.mjs:mjs"; do
         ok "$label: 更新 lark-cli 时指定 npm_config_prefix"
     else
         bad "$label: 更新 lark-cli 时未指定 npm_config_prefix（会装到全局 prefix 并校验失败）"
-    fi
-    # 缺失即装 / 迁移到 ~/.local：复用 decide_install_plan 与 npm_install
-    if grep -qE 'decide_install_plan lark-cli|decideInstallPlan\(.lark-cli.\)' "$f" 2>/dev/null; then
-        ok "$label: 复用安装位置规划（缺失即装 / 迁移到 ~/.local）"
-    else
-        bad "$label: 未复用安装位置规划"
     fi
     # 阶段顺序：lark 必须在 multica 之前被调用
     if python3 - "$f" "$label" <<'PY'
@@ -633,6 +528,118 @@ for pair in "agent-weekly-update.sh:bash" "agent-weekly-update.mjs:mjs"; do
         bad "$label: 缺少 --exists"
     fi
 done
+
+# 参数边界和正常选择由 operations.test.mjs 在隔离环境中验证。
+
+echo "== 安装器管道：curl 失败不能被管道右侧 bash 掩盖（pipefail） =="
+for pair in "agent-weekly-update.sh:bash" "agent-weekly-update.mjs:mjs"; do
+    f="${pair%%:*}"
+    label="${pair##*:}"
+    if grep -qE 'set -o pipefail; curl -fsSL .*\| bash' "$f"; then
+        ok "$label: hermes/multica 安装器管道开启 pipefail"
+    else
+        bad "$label: 安装器管道未开 pipefail，curl 失败会被吞掉"
+    fi
+done
+
+echo "== 网络错误特征：覆盖 DNS / TLS / 连接失败等真实报错 =="
+for pair in "agent-weekly-update.sh:bash" "agent-weekly-update.mjs:mjs"; do
+    f="${pair%%:*}"
+    label="${pair##*:}"
+if python3 - "$f" <<'PY'
+import re, sys
+src = open(sys.argv[1], encoding='utf-8').read()
+# 找到真正的特征正则：含 ETIMEDOUT 的那一行，bash 是 '...'，mjs 是 /.../i
+pieces = []
+for line in src.splitlines():
+    if 'ETIMEDOUT' not in line:
+        continue
+    m = re.search(r"'([^']*ETIMEDOUT[^']*)'", line)
+    if m:
+        pieces.append(m.group(1)); continue
+    m = re.search(r"/([^\n]*ETIMEDOUT[^\n]*)/i", line)
+    if m:
+        pieces.append(m.group(1))
+if not pieces:
+    sys.exit(1)
+pat = pieces[0]
+samples = [
+    "curl: (6) Could not resolve host: github.com",
+    "curl: (7) Failed to connect to example.com port 443",
+    "fatal: unable to access 'https://x/': Could not resolve host: x",
+    "LibreSSL SSL_connect: SSL_ERROR_SYSCALL in connection to x:443",
+    "Temporary failure in name resolution",
+    "connect ETIMEDOUT 1.2.3.4:443",
+]
+bad = []
+for s in samples:
+    if not re.search(pat, s, re.I):
+        bad.append(s)
+sys.exit(1 if bad else 0)
+PY
+    then
+        ok "$label: 网络错误特征匹配 DNS/TLS/连接失败"
+    else
+        bad "$label: 网络错误特征匹配漏掉常见 DNS/TLS/连接失败报错"
+    fi
+    # 本地错误仍不能被误判成网络问题
+if python3 - "$f" <<'PY'
+import re, sys
+src = open(sys.argv[1], encoding='utf-8').read()
+pieces = []
+for line in src.splitlines():
+    if 'ETIMEDOUT' not in line:
+        continue
+    m = re.search(r"'([^']*ETIMEDOUT[^']*)'", line)
+    if m:
+        pieces.append(m.group(1)); continue
+    m = re.search(r"/([^\n]*ETIMEDOUT[^\n]*)/i", line)
+    if m:
+        pieces.append(m.group(1))
+if not pieces:
+    sys.exit(1)
+pat = pieces[0]
+for s in ["npm error code EEXIST", "npm error code EACCES", "npm error code EBADENGINE"]:
+    if re.search(pat, s, re.I):
+        sys.exit(1)
+sys.exit(0)
+PY
+    then
+        ok "$label: 本地错误（EEXIST/EACCES/EBADENGINE）不判成网络问题"
+    else
+        bad "$label: 本地错误被误判成网络问题"
+    fi
+done
+
+echo "== 失败记账：openclaw / lark-cli 二次 update 失败必须计入 failures =="
+if python3 - agent-weekly-update.sh agent-weekly-update.mjs <<'PY'
+import sys
+for path in sys.argv[1:]:
+    src = open(path, encoding='utf-8').read()
+    # 不允许再出现「update || log ...」这种把失败吞掉、不计 failures 的写法
+    if 'openclaw_self_update "$secs" "$prefix" ||' in src:
+        sys.exit(1)
+    if 'lark_cli_self_update "$secs" "$prefix" ||' in src:
+        sys.exit(1)
+    if "if (upd.code !== 0) log('!! openclaw update" in src:
+        sys.exit(1)
+    if "if (upd.code !== 0) log('!! lark-cli update" in src:
+        sys.exit(1)
+sys.exit(0)
+PY
+then
+    ok "二次 update 失败均计入 failures"
+else
+    bad "仍有二次 update 失败只打日志不记账"
+fi
+
+echo "== 代理默认值：bash 与 mjs 的 PROXY_SOCKS 一致（socks5） =="
+if grep -qE 'PROXY_SOCKS="\$\{PROXY_SOCKS:-socks5://127\.0\.0\.1:7891\}"' agent-weekly-update.sh && \
+   grep -qE "process\.env\.PROXY_SOCKS \|\| 'socks5://127\.0\.0\.1:7891'" agent-weekly-update.mjs; then
+    ok "两脚本 PROXY_SOCKS 默认值一致为 socks5://127.0.0.1:7891"
+else
+    bad "PROXY_SOCKS 默认值不一致"
+fi
 
 printf '\n== 结果: %d 通过, %d 失败 ==\n' "$pass" "$fail"
 [ "$fail" -eq 0 ] || exit 1

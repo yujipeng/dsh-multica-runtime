@@ -8,10 +8,9 @@
 > `bak/linux-retired/`，不再维护、不参与测试与内嵌生成。所有机器统一使用最外层的
 > `agent-weekly-update.sh`（Linux 上同样可用）。
 
-## 升级方式：不再调用 update 子命令，统一 npm install
+## 升级方式：按工具使用 npm、原地更新或官方安装器
 
-**不再调用任何工具自带的 `update` 子命令**（`codex update` / `claude update` /
-`reasonix update` / `multica update` 均已移除）。两个脚本里：
+reasonix、codex、claude 和 dsh 由 npm 安装；其他工具按下表更新：
 
 | 工具 | 升级命令 |
 |---|---|
@@ -36,10 +35,10 @@
   prefix 在哪就装哪」。多份并存时「谁在跑」由 PATH 顺序决定，而实测机器上
   `/opt/homebrew/bin` 排在 `~/.local/bin` 之前——装进 `~/.local` 的新版根本不会被
   命中，日志显示升级成功、用户跑的还是旧二进制。
-- **旧独立安装的 releases 清理**：只在 npm 安装**成功**后才清理
-  `~/.codex/packages/standalone/releases`、`~/.local/share/claude/versions`
-  （保留当前版本 + 上一版）；安装失败时不动旧目录，保留旧命令兜底。目录不存在
-  时清理函数直接返回（NPM 版 codex/claude 不再有这些目录）。
+- **保留旧独立安装的版本目录**：脚本不再自动删除
+  `~/.codex/packages/standalone/releases` 或 `~/.local/share/claude/versions`。
+  `codex-code-mode-host` 等附属命令可能仍引用它们，不应只凭 `codex` 或 `claude`
+  已切换到 npm 就删除整个目录。
 - **multica 是 Go 二进制，没有官方 npm 包**：npm 上的 `multica` 包已于
   2026-06-09 撤销发布，其余 `@multica-ai/*` 也都不存在。官方渠道是
   `scripts/install.sh`（下载 GitHub Releases 的 `multica-cli-*` 包）或 brew。
@@ -50,7 +49,7 @@
 ### agent 一律装到 ~/.local（2026-12-15 变更）
 
 **要求**：`reasonix` / `codex` / `claude` / `dsh` 必须全部安装在当前用户目录下的
-`~/.local`。原来装在别处的，**先卸载再重装**，不留两份。
+`~/.local`。原来装在别处的，**先装、再用目标命令的绝对路径验证 `--version`，最后处理旧位置**。
 
 **为什么改**：多份安装并存时，「哪份真的在跑」由 PATH 顺序决定。实测机器上
 `/opt/homebrew/bin` 排在 `~/.local/bin` 之前，于是 npm 把新版装进 `~/.local` 后
@@ -63,7 +62,7 @@
 |---|---|---|
 | `fresh` | 没装过 | 直接装到 `~/.local` |
 | `local` | 已在 `~/.local` 内 | 原地升级（唯一允许 in-place 的情形） |
-| `migrate` | 装在别的 npm prefix | 先 `npm uninstall -g --prefix=<旧>`，再装到 `~/.local` |
+| `migrate` | 装在别的 npm prefix 或由非 npm 安装器管理 | 新版安装且目标 `--version` 通过后，才卸载旧 npm 实例或接管可写的旧命令路径 |
 
 几个实现要点：
 
@@ -73,6 +72,9 @@
 - **旧前缀多半写不了**：`/opt/homebrew` 由 Homebrew 拥有，普通用户无权限。这时
   不硬来、也绝不自动提权，只提示手工执行
   `sudo npm uninstall -g <pkg> --prefix=<旧>`，安装继续进行。
+- **同路径冲突**：如果独立安装已经占用 `~/.local/bin/<name>`，会先暂存旧入口；安装或
+  验证失败时恢复它，即使安装器留下了部分文件或悬空链接。不能安全清理的半成品目录只会隔离，
+  不做递归删除。已由 npm 管理的 `local` 原地安装仍由 npm 修改包内容，不是整包回滚事务。
 - **路径比较必须两侧规范化**：`resolve_path` 用 `pwd -P` 解析过实路径
   （macOS 上 `/tmp` → `/private/tmp`），而 `LOCAL_PREFIX` 来自 `$HOME` 未经解析。
   只做字符串前缀匹配时两侧形式不同会误判——实测把「已装在 `~/.local`」误判成
@@ -162,8 +164,9 @@ dsh 固定安装 **npm `latest`**（2026-12-19 起）：
 
 1. 默认 `npm install -g @deepseek-ai/dsh@latest`，用 npmmirror registry、装到 `~/.local`；
 2. 不再按插件 `engines.dsh` 筛版本，也不再按本机 node 版本降级到 0.2；
-3. 安装失败**不再回滚到旧版本**，而是如实报失败、保持现状（由 `runtime` 段的
-   `pnpm check` / `dsh plugin add` / `--list-models` 冒烟暴露插件是否跟得上）；
+3. 安装失败不会自动选一个更低的 npm 版本重装。跨前缀迁移会保留旧安装；同路径独立入口失败时会恢复。
+   安装阶段失败后跳过本轮 runtime；安装成功后由 `pnpm check` / `dsh plugin add` /
+   `--list-models` 冒烟检查插件是否可用；
 4. 两个应急开关仍在：`DSH_VERSION=0.3.0-rc.4`（钉死确切版本）、
    `DSH_VERSION_TAG=next`（跟随其它 dist-tag；默认即 latest）；
 5. 插件若与 latest 不兼容，脚本会在 dsh 阶段只打印提示，不会提前跳过注册——
@@ -184,7 +187,7 @@ dsh 固定安装 **npm `latest`**（2026-12-19 起）：
   `~/.local/bin/openclaw`）。
   - 缺失/迁移：`npm install -g openclaw@latest --prefix=~/.local
     --allow-scripts=openclaw`；postinstall 需要放行（npm 11.16+/12 默认拦截）。
-    旧位置（如 Homebrew）先卸载；非 npm 管理的旧命令用接管方式改指向新装 bin。
+    本地新入口验证通过后才处理旧位置；非 npm 管理的可写旧命令用接管方式改指向新装 bin。
   - 日常升级：优先 `npm_config_prefix=~/.local npm_config_registry=… openclaw
     update --yes --json`（自带安装类型检测、校验与 gateway 收尾）；失败时用
     `npm install -g openclaw@latest` 重装再试一次。旧版没有 `update` 时先 npm
@@ -212,7 +215,7 @@ dsh 固定安装 **npm `latest`**（2026-12-19 起）：
   默认（不带参数）只有 `dsh + runtime`，不包含 lark / openclaw / hermes；也可用
   `--agents lark` / `--only lark` 只做 lark-cli，`lark-cli` 是 `lark` 的别名。
 - **当前用户安装**：装到 `~/.local`（`npm --prefix ~/.local`），与其他 agent
-  一致：不在 `~/.local` 的旧安装（如 Homebrew 的 `/opt/homebrew`）先卸载再迁移；
+  一致：不在 `~/.local` 的旧安装（如 Homebrew 下的 npm 包）在新入口验证通过后才卸载；
   旧位置不可写时只提示手工处理，脚本内不执行 sudo。
 - **缺失即装**：`lark-cli` 不存在时直接 `npm install -g @larksuite/cli@latest
   --prefix=~/.local --allow-scripts=@larksuite/cli`。
@@ -231,13 +234,14 @@ dsh 固定安装 **npm `latest`**（2026-12-19 起）：
 ## 文件结构
 
 ```
-agent-weekly-update.sh          跨平台 bash 版（macOS / Linux，唯一入口）
+agent-weekly-update.sh          Bash 版（macOS / Linux）
 agent-weekly-update.mjs         Node 版（含 Windows）
 tools/dsh-version-resolver.cjs  版本解析器（唯一源文件）
 tools/embed-resolver.mjs        把解析器内嵌进两个脚本
 bak/linux-retired/              已退役的 Linux 专用脚本（仅存档，不参与构建/测试）
 tests/resolver.test.sh          解析器契约测试
-tests/scripts.test.sh           三脚本静态检查
+tests/scripts.test.sh           双入口静态检查；在临时副本中验证内嵌代码
+tests/{migration,operations,runtime,timeout}.test.mjs  隔离行为测试
 tests/run-all.sh                一键跑全部
 ```
 
@@ -269,11 +273,11 @@ bash agent-weekly-update.sh --agents openclaw,hermes
 # 检查本机已安装的 agent，只更新其中存在的那些
 bash agent-weekly-update.sh --exists
 
-# 预览会装哪个 dsh 版本（不会真的安装）
+# 预览安装标签、目标位置和步骤（不联网查询 tag，也不写日志或创建安装目录）
 bash agent-weekly-update.sh --dry-run
 
-# 只重建插件并重新注册
-bash agent-weekly-update.sh --only runtime
+# 强制重建插件并重新注册
+bash agent-weekly-update.sh --only runtime --force-rebuild
 
 # 只更新 lark-cli（缺失即装、更新 CLI 与 managed Skills）
 bash agent-weekly-update.sh --only lark
@@ -293,34 +297,40 @@ DSH_VERSION=0.3.0-rc.4 bash agent-weekly-update.sh --only dsh
 | `--agents openclaw` / `--only openclaw` | 只更新 openclaw（缺失即装） |
 | `--agents hermes` / `--only hermes` | 只更新 hermes（缺失即装 / 官方安装器修复） |
 | `--agents openclaw,hermes` | 只更新 openclaw 和 hermes |
-| `--exists` | 检查本机已安装的 agent，只更新已存在的（不安装缺失的）；之后重启 multica |
+| `--exists` | 只选择已安装的 agent；一个都没有时不更新、不重启 |
 | `--agents lark` / `--only lark-cli` | 只更新 lark-cli（缺失即装） |
 | `--agents multica` | 只升级 multica CLI |
 | `--only ...` | 旧参数名，语义与 `--agents` 相同（保留兼容） |
 
-两点约定：
+运行约定：
 
-- **选了 dsh 就自动带插件重建**：dsh 与本地插件的 `engines.dsh` 强耦合，只升 CLI
-  不重建插件会留下「CLI 新、launcher 旧」的脱节状态。
+- **选了 dsh 就自动带 runtime 阶段**。需要时按源码、依赖和构建配置重建，并验证 `dist/index.js`
+  与 `dist/index.d.ts`。已有工作树不会被自动 `git pull`，请先更新源码，再运行升级脚本。
+- **profile 的 pnpm store 检查是只读探测**：只有在 profile 目录内得到成功且有效的绝对路径、并确认
+  与既有 store 不同，才重建 profile 的依赖；重建失败后本轮不注册插件。
 - **默认（不带参数）只有 `dsh + runtime`**：不再包含 openclaw / hermes / lark；
   `--all` 才包含全部 agent 和 lark-cli / multica CLI。
-- **所有模式末尾都会重启 multica**（`multica daemon restart` / `start`），无论选了哪些 agent。
-- **未知 agent 名直接报错退出**（退出码 1），不会静默跳过。
+- **预览不运行第三方探针、不写文件**。未知 agent 名或只含分隔符的列表直接报错（退出码 1）。
+- **实际更新互斥**：两入口共享 `~/.local/state/weekly-update.lock`。锁存在时，不安装、不抢锁。
+  异常中断导致锁残留时，先确认脚本及其安装子进程都已停止，再手动移除此空锁目录。
+  超时不会触发可能重叠写入的代理重试。
 
 ### 统一 daemon restart
 
-所有 agent 更新完成后，脚本在末尾**统一执行一次** `multica daemon restart`
-（daemon 没在跑时改为 `daemon start`），让 daemon 重新扫描 PATH 上的新版本 CLI。
+有更新任务且所选阶段均成功时，若 multica 已安装，脚本在末尾**统一执行一次**
+`multica daemon restart`（daemon 没在跑时改为 `daemon start`）。任一更新阶段失败则跳过收尾，
+避免干扰仍在运行的进程。
 之前只在「multica CLI 版本变了」时才 restart，导致 codex/claude/dsh 升级后
 daemon 里跑的仍是旧二进制。重启命令本身通过 `env -u` 清除代理变量，避免长驻
-daemon 继承 `http_proxy`（2026-09-23 教训）。重启后会核对 daemon 的 `Agents:`
-列表，装了的 agent 却没注册会判失败；该行读不到时只提示不判失败。
+daemon 继承 `http_proxy`（2026-09-23 教训）。启动或重启后有限次检查 `daemon status`，
+未运行即判失败，即使 `restart` 退出码为 0。确认 daemon 运行后才核对 `Agents:`；
+当前版本若没输出该行，只提示无法核对注册列表。
 
 可用环境变量：`DSH_VERSION`（钉死版本）、`DSH_VERSION_TAG`（`latest`/`next`/`alpha`）、
 `DSH_MULTICA_RUNTIME`（插件目录）、`MULTICA_PROFILE`（默认 `multica`）、
 `LARK_CLI_NPM_PACKAGE`（lark-cli 的 npm 包名，默认 `@larksuite/cli`）、
-`MULTICA_BIN_DIR`（multica CLI 落点，默认 `$HOME/.local/bin`；指向可写目录即可
-完全避免 sudo）、`AWU_RESOLVER`（解析器路径）、`NPM_REGISTRY`。
+`MULTICA_BIN_DIR`（仅 POSIX：multica CLI 落点，默认 `$HOME/.local/bin`；Windows 安装器使用
+`%USERPROFILE%\.multica\bin`）、`AWU_RESOLVER`（解析器路径）。
 
 ## 验证记录
 
@@ -358,8 +368,7 @@ daemon 继承 `http_proxy`（2026-09-23 教训）。重启后会核对 daemon �
 ### agent 统一到 ~/.local（2026-12-15）
 
 - 用伪造 npm 做端到端，覆盖三种情形：
-  - `migrate`：旧版在 `/old/bin`，日志显示「已从 /old 卸载 → 装到 ~/.local」，
-    最终 `command -v` 命中 `~/.local/bin/codex`，运行输出新版本。
+  - `migrate`：当时使用旧协议「已从 /old 卸载 → 装到 ~/.local」；已改为新入口验证后才卸载。
   - `local`：已在 `~/.local` 时只 `npm install`，**不调用 uninstall**
     （假 npm 里埋了 `SHOULD_NOT_BE_CALLED` 哨兵，确认未触发）。
   - 旧前缀不可写：跳过自动卸载、提示手工 `sudo npm uninstall`，
@@ -393,7 +402,7 @@ daemon 继承 `http_proxy`（2026-09-23 教训）。重启后会核对 daemon �
 
 ## 仍需人工决定的点
 
-- 是否让生产机升到 0.3 通道：取决于那台机器的 node 版本是否 ≥ 24.22.3（或 ≥ 26.13.1）。
-  node 不够时脚本会自动留在 0.2，不会失败。
+- 生产机需要满足目标 DSH 包的 `engines.node`；脚本按 npm `latest` 安装，不会自动降级到 0.2。
+  如需临时固定版本，用 `DSH_VERSION` 显式指定。
 - `dsh plugin allow-version ... --accept-risk` 仍然不写入自动脚本：官方警告可能崩溃或
   丢数据，且 0.2 插件跑在 0.3 运行时上 API 已变，风险高。
