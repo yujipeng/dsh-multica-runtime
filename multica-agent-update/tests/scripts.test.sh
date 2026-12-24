@@ -399,6 +399,93 @@ PY
     fi
 done
 
+echo "== 2026-12-24 排查回填：本地错误不重试代理 / 副本并存 / engines / corepack =="
+# 这一轮排查的五个坑，每个都必须有对应实装，否则会悄悄退回去：
+#   1 claude 原生安装占着目标 bin -> npm EEXIST 死锁，重试代理只会误导排查方向
+#   2 lark-cli 两份并存、脚本自前置 PATH -> 日志报成功但用户跑的是旧版
+#   3 dsh 要求 node ^24.22.3，npm 只 warn 不拦 -> 运行时崩且不记日志
+#   4 pnpm 由 corepack 托管时首次调用静默下载 -> 曾在 store path 卡 6 分 34 秒
+#   5 plugin add 传裸路径 -> pnpm 改写 link: 依赖条目，下一轮解析不到
+for pair in "agent-weekly-update.sh:bash" "agent-weekly-update.mjs:mjs"; do
+    f="${pair%%:*}"
+    label="${pair##*:}"
+    check_has "$f" 'net_failure_since\|isNetworkFailure' \
+        "$label: 区分网络错误与本地错误"
+    if grep -qE 'EEXIST' "$f" 2>/dev/null; then
+        ok "$label: 注释/日志点明 EEXIST 这类本地问题"
+    else
+        bad "$label: 未说明 EEXIST 属于本地问题"
+    fi
+    check_has "$f" 'stash_conflicting_bin\|stashConflictingBin' \
+        "$label: 安装前挪开同路径旧命令"
+    check_has "$f" 'restore_stashed_bin\|restoreStashedBin' \
+        "$label: 安装失败还原旧命令"
+    check_has "$f" 'cleanup_legacy_install\|cleanupLegacyInstall' \
+        "$label: 清理旧独立安装目录"
+    check_has "$f" 'warn_shadow_copies\|warnShadowCopies' \
+        "$label: 检测 PATH 上的并存副本"
+    check_has "$f" 'warn_engine_mismatch\|warnEngineMismatch' \
+        "$label: 核对 engines.node"
+    check_has "$f" 'COREPACK_NPM_REGISTRY' \
+        "$label: corepack 走镜像（避免回落 npmjs.org）"
+    check_has "$f" 'corepack' \
+        "$label: 识别 corepack shim"
+    if grep -qE 'plugin_spec="link:\$dir"|pluginSpec = `link:\$\{dir\}`' "$f" 2>/dev/null; then
+        ok "$label: plugin add 传 link: 前缀"
+    else
+        bad "$label: plugin add 仍传裸路径（pnpm 会改写 link: 条目）"
+    fi
+done
+
+# stash 必须在 install 之前、takeover 之前：否则 EEXIST 死锁依旧
+if python3 - agent-weekly-update.sh agent-weekly-update.mjs <<'PY'
+import re, sys
+for path in sys.argv[1:]:
+    src = open(path, encoding='utf-8').read()
+    i_stash = max(src.find('stash_conflicting_bin "$name"'),
+                  src.find('stashConflictingBin(tool.name'))
+    i_install = max(src.find('npm_install "$pkg" "$prefix"'),
+                    src.find('let result = await install(prefix)'))
+    i_takeover = max(src.find('takeover_cmd "$name" "$existing"'),
+                     src.find('takeoverCommand(tool.name, plan.existing)'))
+    if i_stash < 0 or i_install < 0 or i_takeover < 0:
+        sys.exit(1)
+    if not (i_stash < i_install < i_takeover):
+        sys.exit(1)
+sys.exit(0)
+PY
+then
+    ok "stash 先于 install、install 先于 takeover"
+else
+    bad "stash/install/takeover 顺序不对（EEXIST 死锁仍会复现）"
+fi
+
+# 非网络错误必须提前 return，不能走进代理重试
+if python3 - agent-weekly-update.sh agent-weekly-update.mjs <<'PY'
+import re, sys
+for path in sys.argv[1:]:
+    src = open(path, encoding='utf-8').read()
+    m = re.search(r'(?:^retry_net\(\)|^async function withProxyRetry\()', src, re.M)
+    if not m:
+        sys.exit(1)
+    rest = src[m.end():]
+    end = re.search(r'^}', rest, re.M)
+    body = rest[:end.start()] if end else rest
+    # 必须有「不是网络错误 -> 不重试」的守卫，且守卫里要 return
+    guard = re.search(r'net_failure_since|isNetworkFailure', body)
+    if not guard:
+        sys.exit(1)
+    seg = body[guard.end():]
+    if not re.search(r'return', seg[:400]):
+        sys.exit(1)
+sys.exit(0)
+PY
+then
+    ok "非网络错误不换代理重试"
+else
+    bad "retry_net/withProxyRetry 仍对本地错误换代理重试"
+fi
+
 echo "== lark-cli 阶段：缺失即装 + 当前用户更新 + 位于 multica 之前 =="
 for pair in "agent-weekly-update.sh:bash" "agent-weekly-update.mjs:mjs"; do
     f="${pair%%:*}"

@@ -854,12 +854,40 @@ capture_base() {
         -u no_proxy -u NO_PROXY "$@" 2>&1
 }
 
-# 网络步骤：直连失败且代理可用时带代理重试一次
+# 判断本次失败是否属于网络类问题：只有网络问题才值得换代理重试。
+#
+# EEXIST（旧文件占着目标路径）、EACCES、EBADENGINE 等都是纯本地问题，
+# 换代理重试只是再等一遍、拿到同样的错误，还把日志引向「网络问题」的
+# 错误方向（2026-12-24 排查 claude 安装失败时正是被这条日志带偏的）。
+net_failure_since() {
+    local start="$1" new
+    [ -f "$LOG_FILE" ] || return 1
+    new="$(tail -n +$(( ${start:-0} + 1 )) "$LOG_FILE" 2>/dev/null)"
+    [ -n "$new" ] || return 1
+    printf '%s' "$new" | grep -qiE \
+        'ETIMEDOUT|ECONNREFUSED|ECONNRESET|ENOTFOUND|EAI_AGAIN|EHOSTUNREACH|ENETUNREACH|ERR_SOCKET|getaddrinfo|socket hang up|connection refused|network error|network timeout|request to .* failed|certificate|TLS handshake|(^|[^0-9])(429|502|503|504)([^0-9]|$)'
+}
+
+# 网络步骤：直连失败且失败原因确实与网络有关时，才带代理重试一次
 retry_net() {
     local secs="$1" label="$2"; shift 2
-    if run_cmd "$secs" "$@"; then
-        return 0
+    local rc=0 log_start="" net=0
+    # 记录本轮开始前的日志行数，只看「这次」的输出，别被历史报错带偏
+    [ -f "$LOG_FILE" ] && log_start="$(wc -l <"$LOG_FILE" 2>/dev/null | tr -d ' ')"
+
+    run_cmd "$secs" "$@" || rc=$?
+    [ "$rc" -eq 0 ] && return 0
+
+    # 超时基本等同「等不到响应」，同样值得换代理再试
+    [ "$rc" -eq 124 ] && net=1
+    if [ "$net" -eq 0 ] && net_failure_since "${log_start:-0}"; then
+        net=1
     fi
+    if [ "$net" -eq 0 ]; then
+        log "!! $label 失败(退出码 $rc)，输出中没有网络错误特征（多为本地问题：权限/文件占用/版本约束），不换代理重试"
+        return "$rc"
+    fi
+
     if [ "$proxy_ok" != 1 ]; then
         log "!! $label 直连失败，且无可用代理，跳过重试"
         return 1
@@ -1064,10 +1092,67 @@ verify_tool_in_local() {
     log "   请把 $LOCAL_BIN 前置到 PATH，或删除 $hit"
 }
 
+# 列出某个命令在 PATH（脚本内的 + 用户进入脚本时的原始 PATH）上的所有副本，
+# 解析成真实路径后去重输出。
+#
+# 为什么要看 ORIGINAL_PATH：脚本会把 $LOCAL_BIN 前置，事后只看当前 PATH 永远
+# 「正确」，而用户的交互 shell / cron / daemon 派生进程仍按原顺序找命令。
+all_cmd_copies() {
+    local name="$1" dir p
+    # 管道里的循环是子 shell，变量累加不生效，所以去重交给外层 awk 做
+    printf '%s\n' "$PATH:$ORIGINAL_PATH" | tr ':' '\n' \
+        | awk 'NF && !seen[$0]++' \
+        | while IFS= read -r dir; do
+            p="$dir/$name"
+            [ -e "$p" ] || [ -L "$p" ] || continue
+            resolve_path "$p" 2>/dev/null || printf '%s\n' "$p"
+        done | awk 'NF && !seen[$0]++'
+}
+
+# 核对「除了 ~/.local 那份，PATH 上还有没有别的副本」。
+#
+# verify_tool_in_local 只看 PATH 命中的那一份，而脚本自己前置了 $LOCAL_BIN，
+# 所以它通过并不代表用户侧也通过。实测 lark-cli 两份并存且版本不同
+# （~/.local 1.0.101 / /usr/local 1.0.48，后者 owner 为 nobody 卸不掉）：
+# 脚本日志报升级成功，实际用户跑的还是旧版。这类残留只打一行 log 会被当噪音
+# 忽略，所以按硬失败记账，并给出逐条可粘贴的清理命令。
+# 不在 PATH 上的残留副本检测不到，但也影响不到「谁在跑」，可以不管。
+warn_shadow_copies() {
+    local name="$1" pkg="${2:-}" want list p
+    [ "$DRY_RUN" = 1 ] && return 0
+
+    want="$(resolve_path "$LOCAL_BIN/$name" 2>/dev/null || printf '%s\n' "$LOCAL_BIN/$name")"
+    list="$(all_cmd_copies "$name" | while IFS= read -r p; do
+        [ "$p" = "$want" ] && continue
+        printf '%s\n' "$p"
+    done)"
+    [ -n "$list" ] || return 0
+
+    failures=$((failures + 1))
+    log "!! ${name} 在 PATH 上还有别的副本，实际跑哪份由 PATH 顺序决定："
+    while IFS= read -r p; do
+        [ -n "$p" ] || continue
+        log "     $p"
+    done <<EOF
+$list
+EOF
+    log "   逐条清理（无权限的自己加管理员前缀）："
+    while IFS= read -r p; do
+        [ -n "$p" ] || continue
+        log "     rm -f $p"
+        case "$p" in
+            */lib/node_modules/*)
+                [ -n "$pkg" ] && log "     rm -rf ${p%%/lib/node_modules/*}/lib/node_modules/$pkg"
+                ;;
+        esac
+    done <<EOF
+$list
+EOF
+}
+
 # 从旧前缀卸载某个全局包。返回 0 表示「已经不在那里了」（成功或本来就没有）。
 uninstall_npm_pkg() {
     local pkg="$1" prefix="$2"
-    [ -n "$prefix" ] || return 0
     [ -d "$prefix" ] || return 0
     if [ "$DRY_RUN" = 1 ]; then
         log "[dry-run] npm uninstall -g $pkg --prefix=$prefix"
@@ -1115,14 +1200,103 @@ takeover_cmd() {
     fi
 }
 
+# 安装前把「与目标落点同路径」的旧命令挪开。
+# claude 曾被官方原生安装器装成 ~/.local/bin/claude -> ~/.local/share/claude/versions/x，
+# 这种旧安装不是 npm 管理的（old_prefix 为空），但旧命令路径恰好就是 npm 要写的目标
+# 路径，npm 会以 EEXIST 拒绝覆盖，形成「装不上 -> takeover_cmd 永不执行」的死锁。
+# 所以安装前先挪开，安装失败再还原，避免把用户的命令弄丢。
+STASHED_BIN=""
+STASHED_BACKUP=""
+
+stash_conflicting_bin() {
+    local name="$1" existing="$2" target backup edir tdir
+    STASHED_BIN=""
+    STASHED_BACKUP=""
+    [ -n "$existing" ] || return 0
+    target="$LOCAL_BIN/$name"
+    edir="$(resolve_path "$(dirname "$existing")" 2>/dev/null || dirname "$existing")"
+    tdir="$(resolve_path "$(dirname "$target")" 2>/dev/null || dirname "$target")"
+    [ "$edir" = "$tdir" ] && [ "$(basename "$existing")" = "$name" ] || return 0
+    backup="${target}.bak.$(date +%Y%m%d%H%M%S)"
+    if [ "$DRY_RUN" = 1 ]; then
+        log "[dry-run] 将先挪开与目标同路径的旧命令: ${target} -> ${backup}"
+        return 0
+    fi
+    if mv "$target" "$backup" 2>/dev/null; then
+        STASHED_BIN="$target"
+        STASHED_BACKUP="$backup"
+        log "==> 已把旧命令挪开（避免 npm EEXIST）: ${target} -> ${backup}"
+    else
+        log "!! 无法挪开 ${target}，npm 安装可能因 EEXIST 失败"
+    fi
+}
+
+restore_stashed_bin() {
+    [ -n "$STASHED_BACKUP" ] || return 0
+    if [ ! -e "$STASHED_BACKUP" ] && [ ! -L "$STASHED_BACKUP" ]; then
+        STASHED_BIN=""
+        STASHED_BACKUP=""
+        return 0
+    fi
+    if [ ! -e "$STASHED_BIN" ] && [ ! -L "$STASHED_BIN" ]; then
+        mv "$STASHED_BACKUP" "$STASHED_BIN" 2>/dev/null && \
+            log "==> 安装失败，已还原旧命令: ${STASHED_BIN}"
+    fi
+    STASHED_BIN=""
+    STASHED_BACKUP=""
+}
+
+drop_stashed_bin() {
+    [ -n "$STASHED_BACKUP" ] || return 0
+    rm -f "$STASHED_BACKUP" 2>/dev/null
+    STASHED_BIN=""
+    STASHED_BACKUP=""
+}
+
+# npm 装好后清理旧的独立安装，避免下一轮又被判成 migrate：
+#   claude: ~/.local/share/claude/versions（原生安装器的版本目录）
+#   codex : ~/.codex/packages/standalone/releases
+# 只在「当前命令已不在旧目录里」时才清理，避免把正在用的二进制删掉。
+cleanup_legacy_install() {
+    local name="$1" dir="" real=""
+    case "$name" in
+        claude) dir="$HOME_DIR/.local/share/claude/versions" ;;
+        codex) dir="$HOME_DIR/.codex/packages/standalone/releases" ;;
+        *) return 0 ;;
+    esac
+    [ -d "$dir" ] || return 0
+    real="$(resolve_path "$(command -v "$name" 2>/dev/null || true)" 2>/dev/null || true)"
+    case "$real" in
+        "$dir"/*)
+            log "    当前 ${name} 仍来自旧目录 ${dir}，跳过清理"
+            return 0
+            ;;
+    esac
+    if [ "$DRY_RUN" = 1 ]; then
+        log "[dry-run] 清理旧独立安装目录: ${dir}"
+        return 0
+    fi
+    if rm -rf "$dir" 2>/dev/null; then
+        log "==> 已清理旧独立安装目录: ${dir}"
+    else
+        log "!! 无法清理旧独立安装目录: ${dir}"
+    fi
+}
+
 npm_install() {
-    local pkg="$1" prefix="$2" secs="$3"
-    retry_net "$secs" "npm install -g $pkg" \
-        npm install -g "$pkg" --registry="$NPM_REGISTRY" --prefix="$prefix"
+    local pkg="$1" prefix="$2" secs="$3" allow="${4:-}"
+    if [ -n "$allow" ]; then
+        retry_net "$secs" "npm install -g $pkg" \
+            npm install -g "$pkg" --registry="$NPM_REGISTRY" --prefix="$prefix" \
+            --allow-scripts="$allow"
+    else
+        retry_net "$secs" "npm install -g $pkg" \
+            npm install -g "$pkg" --registry="$NPM_REGISTRY" --prefix="$prefix"
+    fi
 }
 
 ensure_npm_tool() {
-    local name="$1" pkg="$2" secs="$3"
+    local name="$1" pkg="$2" secs="$3" allow="${4:-}"
 
     if ! command -v npm >/dev/null 2>&1; then
         if [ "$npm_missing_reported" != 1 ]; then
@@ -1153,7 +1327,15 @@ ensure_npm_tool() {
         fi
     fi
 
-    if ! npm_install "$pkg" "$prefix" "$secs"; then
+    # 非 npm 管理的旧安装恰好占着目标 bin 路径（例如 claude 的原生安装软链）：
+    # npm 会以 EEXIST 拒绝覆盖，而 takeover 只在安装成功后执行 -> 死锁。
+    # 所以先在安装前把旧命令挪开；装不上再还原。
+    if [ "$mode" = migrate ] && [ -z "$old_prefix" ]; then
+        stash_conflicting_bin "$name" "$existing"
+    fi
+
+    if ! npm_install "$pkg" "$prefix" "$secs" "$allow"; then
+        restore_stashed_bin
         failures=$((failures + 1))
         log "!! $name 安装失败"
         return 0
@@ -1162,12 +1344,15 @@ ensure_npm_tool() {
     # npm 偶发丢失 bin 链接：命令不在 PATH 就重装一次
     if [ "$DRY_RUN" != 1 ] && ! command -v "$name" >/dev/null 2>&1; then
         log "!! $name 命令在安装后丢失，自动重装一次"
-        if ! npm_install "$pkg" "$prefix" "$secs" || ! command -v "$name" >/dev/null 2>&1; then
+        if ! npm_install "$pkg" "$prefix" "$secs" "$allow" || ! command -v "$name" >/dev/null 2>&1; then
+            restore_stashed_bin
             failures=$((failures + 1))
             log "!! $name 重装失败"
             return 0
         fi
     fi
+
+    drop_stashed_bin
 
     # migrate 但旧位置不是 npm 管理的（standalone / brew / 单文件）：
     # 没有 --prefix 可卸载，只能把旧命令路径改指向新装的 bin。
@@ -1181,6 +1366,10 @@ ensure_npm_tool() {
     log "==> $name 版本: ${before:-(未安装)} -> ${after:-(未知)}（命令 $(command -v "$name" 2>/dev/null || echo 未找到)）"
 
     verify_tool_in_local "$name" "$existing"
+    warn_shadow_copies "$name" "$pkg"
+
+    # 装成功后清理旧的独立安装目录，否则下一轮仍被判成 migrate 并再次踩坑
+    cleanup_legacy_install "$name"
 }
 
 # ---------------------------------------------------------------------------
@@ -1305,6 +1494,7 @@ ensure_dsh() {
     log "==> dsh 版本: ${before:-(未安装)} -> ${after:-(未知)}（命令 $(command -v dsh 2>/dev/null || echo 未找到)）"
 
     verify_tool_in_local dsh "$existing"
+    warn_shadow_copies dsh "$DSH_NPM_PACKAGE"
 
     # 仅提示：dsh 装的是 latest，插件若还停留在旧 engines.dsh 由 runtime 段报错
     local pdir range=""
@@ -1314,6 +1504,47 @@ ensure_dsh() {
     fi
     if [ -n "$range" ] && [ -n "$after" ] && [ "$(node "$(resolver_path 2>/dev/null)" sat "$after" "$range" 2>/dev/null)" != "yes" ]; then
         log "!! 提示: 已装的 dsh ${after} 超出当前插件声明范围 ${range}，runtime 段需要适配或升级插件"
+    fi
+
+    warn_engine_mismatch "$LOCAL_PREFIX/lib/node_modules/@deepseek-ai/dsh"
+}
+
+# npm 对 engines 只 warn 不拦（2026-12-24：dsh 0.3.0-rc.4 要求 node ^24.22.3，
+# 本机 v24.18.0，安装退出码 0、冒烟也过），但运行时一旦碰到新 API 就会崩——
+# 而崩溃时刻不会出现在升级日志里。所以在装完后主动核对一次并明确提示。
+node_version() {
+    command -v node >/dev/null 2>&1 || return 0
+    node -v 2>/dev/null | sed 's/^v//' | head -n 1
+}
+
+# <安装目录或包名>：读 package.json 的 engines.node 并与当前 node 比对
+warn_engine_mismatch() {
+    local target="$1" pkg_json="" wanted="" cur="" rp
+    [ -n "$target" ] || return 0
+    case "$target" in
+        */package.json) pkg_json="$target" ;;
+        *) pkg_json="$target/package.json" ;;
+    esac
+    [ -f "$pkg_json" ] || return 0
+    wanted="$(sed -n 's/.*"node"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$pkg_json" | head -n 1)"
+    [ -n "$wanted" ] || return 0
+    cur="$(node_version)"
+    [ -n "$cur" ] || return 0
+    rp="$(resolver_path 2>/dev/null)" || rp=""
+    [ -n "$rp" ] || return 0
+    [ "$(node "$rp" sat "$cur" "$wanted" 2>/dev/null)" = "yes" ] && return 0
+
+    failures=$((failures + 1))
+    local sug
+    # 取范围里第一个出现的具体版本（^24.22.3 || >=26.13.1 -> 24.22.3）供 nvm 使用：
+    # 直接把整段范围塞给 `nvm install` 是无效参数。
+    sug="$(printf '%s' "$wanted" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1)"
+    log "!! node ${cur} 不满足 ${pkg_json} 声明的 engines.node=${wanted}"
+    log "   npm 只 warn 不拦，装上也能跑，但遇到新 API 会崩溃且不会记在升级日志里"
+    if [ -n "$sug" ]; then
+        log "   处理: nvm install ${sug} && nvm use ${sug}（可用 nvm alias default ${sug} 固定）"
+    else
+        log "   处理: 升级 node 到满足 ${wanted} 的版本"
     fi
 }
 
@@ -1383,6 +1614,52 @@ ensure_pnpm() {
     npm_install pnpm "$LOCAL_PREFIX" 600 && command -v pnpm >/dev/null 2>&1
 }
 
+# pnpm 若是 corepack 托管（node 自带的 shim），首次调用会在后台下载对应版本，
+# 而且默认去 registry.npmjs.org、不打印任何日志、没有超时。2026-12-24 实测
+# 这一轮就在 `pnpm store path` 处静默卡了 6 分 34 秒，日志里是一段空白。
+# 所以：预热一次（走镜像 + 有超时 + 失败可感知），并把之后每次调用都带上
+# COREPACK_NPM_REGISTRY，避免再回落到 npmjs.org。
+pnpm_is_corepack_shim() {
+    local bin real
+    bin="$(command -v pnpm 2>/dev/null)" || return 1
+    [ -n "$bin" ] || return 1
+    real="$(resolve_path "$bin")"
+    case "$real" in
+        */corepack/*) return 0 ;;
+    esac
+    return 1
+}
+
+ensure_pnpm_ready() {
+    command -v pnpm >/dev/null 2>&1 || return 0
+    if [ "$DRY_RUN" = 1 ]; then
+        log "[dry-run] 将预热 pnpm（corepack shim 会静默下载）"
+        return 0
+    fi
+    if pnpm_is_corepack_shim; then
+        log "==> pnpm 由 corepack 托管，先预热一次（走 ${NPM_REGISTRY}，避免静默下载）"
+        if run_cmd 180 env COREPACK_ENABLE_DOWNLOAD_PROMPT=0 \
+                COREPACK_NPM_REGISTRY="$NPM_REGISTRY" pnpm --version; then
+            log "==> pnpm 预热完成"
+        else
+            failures=$((failures + 1))
+            log "!! pnpm 预热失败（corepack 下载失败或超时），后续 pnpm 步骤可能失败"
+        fi
+        return 0
+    fi
+    run_cmd 60 pnpm --version || log "!! pnpm --version 失败"
+}
+
+# 读 pnpm store 路径：带超时并固定 corepack 的下载源。
+capture_pnpm_store() {
+    [ "$DRY_RUN" = 1 ] && return 0
+    local out=""
+    # 注意：run_cmd 是 shell 函数，不能用 env 前缀调用；这里以临时环境变量传值。
+    out="$(COREPACK_ENABLE_DOWNLOAD_PROMPT=0 COREPACK_NPM_REGISTRY="$NPM_REGISTRY" \
+        run_cmd 120 pnpm store path 2>&1 | tail -n 1)"
+    printf '%s\n' "$out"
+}
+
 # profile 的 node_modules 绑定创建它时的 pnpm store 大版本；
 # 系统 pnpm 升级后直接 add 插件会报 ERR_PNPM_UNEXPECTED_STORE，这里检测并重建。
 yaml_value() {
@@ -1411,9 +1688,14 @@ ensure_profile_store() {
     [ -f "$modules" ] || return 0
     command -v pnpm >/dev/null 2>&1 || return 0
 
+    # 依赖已就绪时不会走 install 分支，但这里仍要读 store 路径——若 pnpm 是
+    # corepack shim 且未预热，这一步就是那个静默下载点，所以先确保就绪。
+    ensure_pnpm_ready
+
     old_store="$(expand_home "$(yaml_value "$modules" storeDir)")"
     old_pm="$(yaml_value "$modules" packageManager)"
-    cur_store="$(expand_home "$(pnpm store path 2>/dev/null | tail -n 1)")"
+    # 必须带超时：corepack shim 首次调用会静默下载，这里曾卡过 6 分 34 秒
+    cur_store="$(expand_home "$(capture_pnpm_store | tail -n 1)")"
 
     if [ -z "$old_store" ] || [ -z "$cur_store" ]; then
         log "==> 无法判定 profile 的 pnpm store（已用=${old_store:-未知}，当前=${cur_store:-未知}），跳过检测"
@@ -1498,6 +1780,8 @@ ensure_runtime() {
             failures=$((failures + 1))
             return 0
         fi
+        # corepack shim 首次调用会静默下载（无日志、无超时），先预热一次
+        ensure_pnpm_ready
         # pnpm 10+ 会拦住依赖的构建脚本；不先放行，install 会以
         # ERR_PNPM_IGNORED_BUILDS 失败（pnpm 11 实测退出码 1）
         ensure_runtime_build_allowlist "$dir"
@@ -1535,9 +1819,14 @@ ensure_runtime() {
     ensure_profile_store
 
     # run_cmd 已把输出 tee 进总日志，这里只需在失败时回看尾部判断原因
-    log "==> dsh plugin --profile $MULTICA_PROFILE add $dir"
+    # 传 link: 前缀而不是裸路径：profile 的 package.json 里记录的是
+    # "link:/path"，pnpm 把裸绝对路径当成「另一个来源」，每次都 WARN
+    # "Replaced ... with ... from a different source" 并改写依赖条目，
+    # 语义会慢慢漂走，下一轮 runtime_dir() 用 startsWith('link:') 就解析不到。
+    local plugin_spec="link:$dir"
+    log "==> dsh plugin --profile $MULTICA_PROFILE add $plugin_spec"
     local add_rc=0
-    run_cmd 300 dsh plugin --profile "$MULTICA_PROFILE" add "$dir" || add_rc=$?
+    run_cmd 300 dsh plugin --profile "$MULTICA_PROFILE" add "$plugin_spec" || add_rc=$?
     if [ "$add_rc" -ne 0 ]; then
         failures=$((failures + 1))
         log "!! dsh plugin add 失败(退出码 $add_rc)"
@@ -1715,6 +2004,9 @@ ensure_lark() {
     log "==> lark-cli 版本: ${before:-(未安装)} -> ${after:-(未知)}（命令 $(command -v lark-cli 2>/dev/null || echo 未找到)）"
 
     verify_tool_in_local lark-cli "$existing"
+    # 实测 /usr/local 那份 owner 为 nobody、自动卸载不了，只靠 verify_tool_in_local
+    # （脚本内已把 ~/.local 前置）会误报成功——用户的 shell 仍命中旧版。
+    warn_shadow_copies lark-cli "$LARK_CLI_NPM_PACKAGE"
 }
 
 # ---------------------------------------------------------------------------
@@ -1994,13 +2286,22 @@ main() {
     detect_proxy
     diagnose
 
+    # corepack 托管的 pnpm 默认去 registry.npmjs.org 静默下载、且无日志无超时
+    # （2026-12-24 实测在 pnpm store path 处卡了 6 分 34 秒）。这里统一改指向镜像，
+    # 并关闭下载提示；后续所有 pnpm 调用都继承这两个变量。
+    export COREPACK_ENABLE_DOWNLOAD_PROMPT=0
+    export COREPACK_NPM_REGISTRY="$NPM_REGISTRY"
+
     local t
     for t in $ALL_AGENTS; do
         tool_selected "$t" || continue
         case "$t" in
             reasonix) ensure_npm_tool reasonix reasonix 600 ;;
             codex) ensure_npm_tool codex @openai/codex 600 ;;
-            claude) ensure_npm_tool claude @anthropic-ai/claude-code 600 ;;
+            # claude 的 bin 真身是 bin/claude.exe，靠 postinstall 落地；npm 11 会拦
+            # install scripts，不放行会留下 1KB 占位符（--version 报 native binary
+            # not installed）。所以必须显式 --allow-scripts。
+            claude) ensure_npm_tool claude @anthropic-ai/claude-code 600 @anthropic-ai/claude-code ;;
             # dsh 单独走 ensure_dsh：直接装 latest，并带安装方式迁移与自检
             dsh) ensure_dsh ;;
         esac

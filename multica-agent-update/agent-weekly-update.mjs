@@ -534,7 +534,10 @@ const PROXY_KEYS = [
 const NPM_TOOLS = [
   { name: 'reasonix', pkg: 'reasonix', timeoutMs: 600000 },
   { name: 'codex', pkg: '@openai/codex', timeoutMs: 600000 },
-  { name: 'claude', pkg: '@anthropic-ai/claude-code', timeoutMs: 600000 },
+  // claude 的 bin 真身是 bin/claude.exe，靠 postinstall 落地；npm 11 会拦
+  // install scripts，不放行会留下 1KB 占位符（--version 报 native binary
+  // not installed）。所以必须显式 --allow-scripts。
+  { name: 'claude', pkg: '@anthropic-ai/claude-code', timeoutMs: 600000, allowScripts: '@anthropic-ai/claude-code' },
 ];
 
 const opts = {
@@ -869,13 +872,31 @@ async function detectProxy() {
   return proxyAvailable;
 }
 
+/** 是否是网络类错误：只有网络问题才值得换代理重试。
+ *  EEXIST（旧文件占着目标路径）、EACCES、EBADENGINE 都是纯本地问题，换代理
+ *  只会再等一遍、拿到同样错误，还把日志引向「网络问题」的错误方向。
+ *  超时（timedOut）等同「等不到响应」，视为网络问题。 */
+const NET_ERROR_RE = /ETIMEDOUT|ECONNREFUSED|ECONNRESET|ENOTFOUND|EAI_AGAIN|EHOSTUNREACH|ENETUNREACH|ERR_SOCKET|getaddrinfo|socket hang up|connection refused|network error|network timeout|request to .* failed|certificate|TLS handshake|(^|[^0-9])(429|502|503|504)([^0-9]|$)/i;
+
+function isNetworkFailure(result) {
+  if (!result) return false;
+  if (result.timedOut) return true;
+  return NET_ERROR_RE.test(`${result.stdout || ''}\n${result.stderr || ''}`);
+}
+
 /**
- * 网络步骤按需代理：先直连；失败且代理可用时带代理重试一次。
+ * 网络步骤按需代理：先直连；失败原因确实与网络有关且代理可用时才重试一次。
  * fn 接收一个 env，用于传给 run()。
  */
 async function withProxyRetry(fn, label) {
   const first = await fn(baseEnv());
   if (first.code === 0) return first;
+
+  if (!isNetworkFailure(first)) {
+    log(`!! ${label} 失败(退出码 ${first.code})，输出中没有网络错误特征` +
+        `（多为本地问题：权限/文件占用/版本约束），不换代理重试`);
+    return first;
+  }
 
   if (!proxyAvailable) {
     log(`!! ${label} 直连失败，且无可用代理，跳过重试`);
@@ -1175,6 +1196,72 @@ async function uninstallNpmPkg(pkg, prefix) {
 }
 
 /**
+ * 列出某命令在 PATH（脚本内的 + 进入脚本时的原始 PATH）上的所有副本，
+ * 解析真身并去重。
+ *
+ * 为什么要看 ORIGINAL_PATH：脚本会把 $LOCAL_BIN 前置，事后只看当前 PATH
+ * 永远「正确」，而用户的交互 shell / cron / daemon 派生进程仍按原顺序找命令。
+ */
+function allCmdCopies(name) {
+  const dirs = [...(process.env.PATH || '').split(path.delimiter),
+    ...ORIGINAL_PATH.split(path.delimiter)].filter(Boolean);
+  const exts = binExtensions();
+  const seenDir = new Set();
+  const seen = new Set();
+  const out = [];
+  for (const dir of dirs) {
+    const key = IS_WIN ? dir.toLowerCase() : dir;
+    if (seenDir.has(key)) continue;
+    seenDir.add(key);
+    for (const ext of exts) {
+      const candidate = path.join(dir, name + ext);
+      let exists = false;
+      try {
+        fs.lstatSync(candidate);
+        exists = true;
+      } catch {
+        // 不存在，跳过
+      }
+      if (!exists) continue;
+      const real = realpathSafe(candidate);
+      const rkey = IS_WIN ? real.toLowerCase() : real;
+      if (seen.has(rkey)) continue;
+      seen.add(rkey);
+      out.push(real);
+    }
+  }
+  return out;
+}
+
+/**
+ * 核对「除了 ~/.local 那份，PATH 上还有没有别的副本」。
+ *
+ * verifyToolInLocal 只看 PATH 命中的那一份，而脚本自己前置了 $LOCAL_BIN，
+ * 所以它通过并不代表用户侧也通过。实测 lark-cli 两份并存且版本不同
+ * （~/.local 1.0.101 / /usr/local 1.0.48，后者 owner 为 nobody 卸不掉）：
+ * 脚本日志报升级成功，实际用户跑的还是旧版。这类残留只打一行 log 会被当噪音
+ * 忽略，所以按硬失败记账，并给出逐条可粘贴的清理命令。
+ * 不在 PATH 上的残留检测不到，但也影响不到「谁在跑」，可以不管。
+ */
+function warnShadowCopies(name, pkg) {
+  if (opts.dryRun) return;
+  const want = realpathSafe(localBinFor(name));
+  const shadows = allCmdCopies(name).filter((p) => p !== want);
+  if (shadows.length === 0) return;
+
+  failures += 1;
+  log(`!! ${name} 在 PATH 上还有别的副本，实际跑哪份由 PATH 顺序决定：`);
+  for (const p of shadows) log(`     ${p}`);
+  log('   逐条清理（无权限的自己加管理员前缀）：');
+  const marker = `${path.sep}lib${path.sep}node_modules${path.sep}`;
+  for (const p of shadows) {
+    log(`     rm -f ${p}`);
+    const idx = p.indexOf(marker);
+    if (idx > 0 && pkg) log(`     rm -rf ${path.join(p.slice(0, idx), 'lib', 'node_modules', pkg)}`);
+  }
+}
+
+/**
  * 安装后校验：PATH 上实际命中的必须是 ~/.local 里那一份。
  * 不校验就会出现「装在 A、跑的是 B」——脚本说成功，用户是旧版。
  */
@@ -1250,6 +1337,110 @@ function ensureNpmToolUnavailableNotice() {
   log('!! 未找到 npm：跳过所有 npm 工具');
 }
 
+/**
+ * 安装前把「与目标落点同路径」的旧命令挪开。
+ *
+ * claude 曾被官方原生安装器装成 ~/.local/bin/claude -> ~/.local/share/claude/versions/x，
+ * 这种旧安装不是 npm 管理的（oldPrefix 为空），但旧命令路径恰好就是 npm 要写的目标
+ * 路径，npm 会以 EEXIST 拒绝覆盖，形成「装不上 -> takeoverCommand 永不执行」的死锁。
+ * 所以安装前先挪开；安装失败再还原，避免把用户的命令弄丢。
+ */
+let stashedBin = null;
+let stashedBackup = null;
+
+function stashConflictingBin(name, existing) {
+  stashedBin = null;
+  stashedBackup = null;
+  if (!existing) return;
+  const target = localBinFor(name);
+  const edir = realpathSafe(path.dirname(existing));
+  const tdir = realpathSafe(path.dirname(target));
+  if (edir !== tdir || path.basename(existing) !== path.basename(target)) return;
+  const stamp = new Date().toISOString().replace(/[-:T.Z]/g, '').slice(0, 14);
+  const backup = `${target}.bak.${stamp}`;
+  if (opts.dryRun) {
+    log(`[dry-run] 将先挪开与目标同路径的旧命令: ${target} -> ${backup}`);
+    return;
+  }
+  try {
+    fs.renameSync(target, backup);
+    stashedBin = target;
+    stashedBackup = backup;
+    log(`==> 已把旧命令挪开（避免 npm EEXIST）: ${target} -> ${backup}`);
+  } catch (err) {
+    log(`!! 无法挪开 ${target}（${err.message}），npm 安装可能因 EEXIST 失败`);
+  }
+}
+
+function restoreStashedBin() {
+  if (!stashedBackup) return;
+  const backup = stashedBackup;
+  const target = stashedBin;
+  stashedBin = null;
+  stashedBackup = null;
+  let backupExists = true;
+  try {
+    fs.lstatSync(backup);
+  } catch {
+    backupExists = false;
+  }
+  if (!backupExists) return;
+  let targetExists = true;
+  try {
+    fs.lstatSync(target);
+  } catch {
+    targetExists = false;
+  }
+  if (targetExists) return;
+  try {
+    fs.renameSync(backup, target);
+    log(`==> 安装失败，已还原旧命令: ${target}`);
+  } catch (err) {
+    log(`!! 还原旧命令失败 ${target}: ${err.message}`);
+  }
+}
+
+function dropStashedBin() {
+  if (!stashedBackup) return;
+  try {
+    fs.unlinkSync(stashedBackup);
+  } catch {
+    // 备份文件已不存在，忽略
+  }
+  stashedBin = null;
+  stashedBackup = null;
+}
+
+/**
+ * npm 装好后清理旧的独立安装，避免下一轮又被判成 migrate：
+ *   claude: ~/.local/share/claude/versions（原生安装器的版本目录）
+ *   codex : ~/.codex/packages/standalone/releases
+ * 只在「当前命令已不在旧目录里」时才清理，避免把正在用的二进制删掉。
+ */
+function cleanupLegacyInstall(name) {
+  const dirs = {
+    claude: path.join(HOME, '.local', 'share', 'claude', 'versions'),
+    codex: path.join(HOME, '.codex', 'packages', 'standalone', 'releases'),
+  };
+  const dir = dirs[name];
+  if (!dir || !fs.existsSync(dir)) return;
+  const cur = realpathSafe(which(name) || '');
+  if (cur.startsWith(dir + path.sep)) {
+    log(`    当前 ${name} 仍来自旧目录 ${dir}，跳过清理`);
+    return;
+  }
+  if (opts.dryRun) {
+    log(`[dry-run] 清理旧独立安装目录: ${dir}`);
+    return;
+  }
+  try {
+    fs.rmSync(dir, { recursive: true, force: true });
+    log(`==> 已清理旧独立安装目录: ${dir}`);
+  } catch (err) {
+    log(`!! 无法清理旧独立安装目录 ${dir}: ${err.message}`);
+  }
+}
+
 async function ensureNpmTool(tool) {
   const npm = which('npm');
   if (!npm) {
@@ -1279,16 +1470,27 @@ async function ensureNpmTool(tool) {
   const install = (prefix) => withProxyRetry(
     (env) => run(
       npm,
-      ['install', '-g', tool.pkg, `--registry=${NPM_REGISTRY}`, `--prefix=${prefix}`],
+      [
+        'install', '-g', tool.pkg, `--registry=${NPM_REGISTRY}`, `--prefix=${prefix}`,
+        ...(tool.allowScripts ? [`--allow-scripts=${tool.allowScripts}`] : []),
+      ],
       { env, timeoutMs: tool.timeoutMs },
     ),
     `npm install -g ${tool.pkg}`,
   );
 
+  // 非 npm 管理的旧安装恰好占着目标 bin 路径（例如 claude 的原生安装软链）：
+  // npm 会以 EEXIST 拒绝覆盖，而 takeover 只在安装成功后执行 -> 死锁。
+  // 所以先在安装前把旧命令挪开；装不上再还原。
+  if (plan.mode === 'migrate' && !plan.oldPrefix) {
+    stashConflictingBin(tool.name, plan.existing);
+  }
+
   const prefix = plan.prefix;
   let result = await install(prefix);
 
   if (result.code !== 0) {
+    restoreStashedBin();
     failures += 1;
     log(`!! ${tool.name} 安装失败(退出码 ${result.code})`);
     return;
@@ -1299,11 +1501,14 @@ async function ensureNpmTool(tool) {
     log(`!! ${tool.name} 命令在安装后丢失，自动重装一次`);
     result = await install(prefix);
     if (result.code !== 0 || !which(tool.name)) {
+      restoreStashedBin();
       failures += 1;
       log(`!! ${tool.name} 重装失败`);
       return;
     }
   }
+
+  dropStashedBin();
 
   // migrate 但旧位置不是 npm 管理的（standalone / brew / 单文件）：
   // 没有 --prefix 可卸载，只能把旧命令路径改指向新装的 bin。
@@ -1316,6 +1521,10 @@ async function ensureNpmTool(tool) {
       `（命令 ${which(tool.name) || '未找到'}）`);
 
   verifyToolInLocal(tool.name, plan.existing);
+  warnShadowCopies(tool.name, tool.pkg);
+
+  // 装成功后清理旧的独立安装目录，否则下一轮仍被判成 migrate 并再次踩坑
+  cleanupLegacyInstall(tool.name);
 }
 
 // ---------------------------------------------------------------------------
@@ -1465,12 +1674,44 @@ async function ensureDsh() {
   log(`==> dsh 版本: ${before || '(未安装)'} -> ${after || '(未知)'}（命令 ${which('dsh') || '未找到'}）`);
 
   verifyToolInLocal('dsh', plan.existing);
+  warnShadowCopies('dsh', DSH_PKG);
 
   // 仅提示：dsh 装的是 latest，插件若还停留在旧 engines.dsh 由 runtime 段报错
   const runtimeDir = resolveRuntimeDir();
   const range = pluginDshRange(runtimeDir);
   if (after && range && !satisfiesDsh(after, range)) {
     log(`!! 提示: 已装的 dsh ${after} 超出当前插件声明范围 ${range}，runtime 段需要适配或升级插件`);
+  }
+  warnEngineMismatch(path.join(LOCAL_PREFIX, 'lib', 'node_modules', DSH_PKG));
+}
+
+/**
+ * npm 对 engines 只 warn 不拦（2026-12-24：dsh 0.3.0-rc.4 要求 node ^24.22.3，
+ * 本机 v24.18.0，安装退出码 0、冒烟也过），但运行时一旦碰到新 API 就会崩——
+ * 而崩溃时刻不会出现在升级日志里。所以装完后主动核对一次并明确提示。
+ */
+function warnEngineMismatch(pkgDir) {
+  if (!pkgDir) return;
+  const pkgFile = pkgDir.endsWith('package.json') ? pkgDir : path.join(pkgDir, 'package.json');
+  let wanted;
+  try {
+    const pkg = JSON.parse(fs.readFileSync(pkgFile, 'utf8'));
+    wanted = pkg && pkg.engines && typeof pkg.engines.node === 'string' ? pkg.engines.node.trim() : '';
+  } catch {
+    return;
+  }
+  if (!wanted) return;
+  const cur = String(process.versions.node);
+  if (satisfiesDsh(cur, wanted)) return;
+
+  failures += 1;
+  log(`!! node ${cur} 不满足 ${pkgFile} 声明的 engines.node=${wanted}`);
+  log('   npm 只 warn 不拦，装上也能跑，但遇到新 API 会崩溃且不会记在升级日志里');
+  const m = wanted.match(/[0-9]+\.[0-9]+\.[0-9]+/);
+  if (m) {
+    log(`   处理: nvm install ${m[0]} && nvm use ${m[0]}（可用 nvm alias default ${m[0]} 固定）`);
+  } else {
+    log(`   处理: 升级 node 到满足 ${wanted} 的版本`);
   }
 }
 
@@ -1586,6 +1827,60 @@ async function ensurePnpm() {
   return true;
 }
 
+/**
+ * pnpm 若是 corepack 托管（node 自带的 shim），首次调用会在后台下载对应版本，
+ * 而且默认去 registry.npmjs.org、不打印任何日志、没有超时。2026-12-24 实测
+ * 这一轮就在 `pnpm store path` 处静默卡了 6 分 34 秒，日志里是一段空白。
+ * 所以：预热一次（走镜像 + 有超时 + 失败可感知），并把之后每次调用都带上
+ * COREPACK_NPM_REGISTRY，避免再回落到 npmjs.org。
+ */
+function pnpmIsCorepackShim() {
+  const bin = which('pnpm');
+  if (!bin) return false;
+  return realpathSafe(bin).includes(`${path.sep}corepack${path.sep}`);
+}
+
+async function ensurePnpmReady() {
+  if (!which('pnpm')) return;
+  if (opts.dryRun) {
+    log('[dry-run] 将预热 pnpm（corepack shim 会静默下载）');
+    return;
+  }
+  const corepackEnv = {
+    ...baseEnv(),
+    COREPACK_ENABLE_DOWNLOAD_PROMPT: '0',
+    COREPACK_NPM_REGISTRY: NPM_REGISTRY,
+  };
+  if (pnpmIsCorepackShim()) {
+    log(`==> pnpm 由 corepack 托管，先预热一次（走 ${NPM_REGISTRY}，避免静默下载）`);
+    const r = await run('pnpm', ['--version'], { env: corepackEnv, timeoutMs: 180000 });
+    if (r.code === 0) {
+      log('==> pnpm 预热完成');
+    } else {
+      failures += 1;
+      log('!! pnpm 预热失败（corepack 下载失败或超时），后续 pnpm 步骤可能失败');
+    }
+    return;
+  }
+  const r = await run('pnpm', ['--version'], { env: corepackEnv, timeoutMs: 60000 });
+  if (r.code !== 0) log('!! pnpm --version 失败');
+}
+
+/** 读 pnpm store 路径：带超时并固定 corepack 的下载源。 */
+async function capturePnpmStore() {
+  if (opts.dryRun) return '';
+  const r = await run('pnpm', ['store', 'path'], {
+    env: {
+      ...baseEnv(),
+      COREPACK_ENABLE_DOWNLOAD_PROMPT: '0',
+      COREPACK_NPM_REGISTRY: NPM_REGISTRY,
+    },
+    timeoutMs: 120000,
+    capture: true,
+  });
+  return firstLine(`${r.stdout}\n${r.stderr}`);
+}
+
 /** profile 目录（dsh 注册插件时操作的地方） */
 function profileDir() {
   return path.join(HOME, '.dsh', 'profiles', MULTICA_PROFILE);
@@ -1623,7 +1918,12 @@ async function ensureProfileStore() {
   const meta = readModulesMeta(modulesFile);
   if (!meta || !meta.storeDir) return;
 
-  const current = firstLine(syncRun(pnpm, ['store', 'path'], 20000).stdout);
+  // 依赖已就绪时不会走 install 分支，但这里仍要读 store 路径——若 pnpm 是
+  // corepack shim 且未预热，这一步就是那个静默下载点，所以先确保就绪。
+  await ensurePnpmReady();
+
+  // 必须带超时：corepack shim 首次调用会静默下载，这里曾卡过 6 分 34 秒
+  const current = firstLine(await capturePnpmStore());
   if (!current) return;
 
   const oldStore = path.resolve(expandHome(meta.storeDir));
@@ -1691,6 +1991,8 @@ async function ensureRuntime() {
       failures += 1;
       return;
     }
+    // corepack shim 首次调用会静默下载（无日志、无超时），先预热一次
+    await ensurePnpmReady();
     // pnpm 10+ 会拦住依赖的构建脚本，不放行会让 install 直接失败
     ensureRuntimeBuildAllowlist(dir);
     log('==> pnpm install --no-lockfile');
@@ -1727,8 +2029,13 @@ async function ensureRuntime() {
   // 插件注册前先确保 profile 的 pnpm store 与当前 pnpm 匹配
   await ensureProfileStore();
 
-  log(`==> dsh plugin --profile ${MULTICA_PROFILE} add ${dir}`);
-  const add = await run('dsh', ['plugin', '--profile', MULTICA_PROFILE, 'add', dir], {
+  // 传 link: 前缀而不是裸路径：profile 的 package.json 里记录的是
+  // "link:/path"，pnpm 把裸绝对路径当成「另一个来源」，每次都 WARN
+  // "Replaced ... with ... from a different source" 并改写依赖条目，
+  // 语义会慢慢漂走，下一轮 resolveRuntimeDir() 用 startsWith('link:') 就解析不到。
+  const pluginSpec = `link:${dir}`;
+  log(`==> dsh plugin --profile ${MULTICA_PROFILE} add ${pluginSpec}`);
+  const add = await run('dsh', ['plugin', '--profile', MULTICA_PROFILE, 'add', pluginSpec], {
     timeoutMs: 300000,
   });
   if (add.code !== 0) {
@@ -1924,6 +2231,9 @@ async function ensureLark() {
   log(`==> lark-cli 版本: ${before || '(未安装)'} -> ${after || '(未知)'}` +
       `（命令 ${which('lark-cli') || '未找到'}）`);
   verifyToolInLocal('lark-cli', plan.existing);
+  // 实测 /usr/local 那份 owner 为 nobody、自动卸载不了：只靠 verifyToolInLocal
+  // （脚本内已把 ~/.local 前置）会误报成功，而用户的 shell 仍命中旧版。
+  warnShadowCopies('lark-cli', LARK_CLI_NPM_PACKAGE);
 }
 
 // ---------------------------------------------------------------------------
