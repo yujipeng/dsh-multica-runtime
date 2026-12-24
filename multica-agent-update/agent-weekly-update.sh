@@ -4,6 +4,8 @@
 # 覆盖：
 #   reasonix / codex / claude / dsh   npm 全局安装（默认装到 ~/.local，已装则原地）
 #   dsh-multica-runtime               目录解析、按需安装构建、注册、冒烟
+#   openclaw                          npm 全局安装到 ~/.local，自带 update 升级（位于 lark-cli 之前）
+#   hermes                            官方安装器 / 自带 update，升级到当前用户（位于 lark-cli 之前）
 #   lark-cli                          缺失即装到 ~/.local，自带 update 同步 skills
 #   multica                           CLI 安装/升级 + self-host 配置 + daemon 状态/启停
 #
@@ -12,14 +14,16 @@
 #   - 单步失败只计数，不中断后续步骤；末尾有失败则 exit 1
 #   - 代理默认不用；网络步骤直连失败且本机代理可达时，带代理重试一次
 #   - daemon 相关命令一律剔除代理变量，避免长驻进程继承（2026-09-23 教训）
-#   - 默认只更新 dsh；用 --agents 选择其它 agent，--all 更新全部
+#   - 默认只更新 dsh + runtime；用 --agents 选择其它 agent，--all 更新全部，
+#     --exists 只更新本机已安装的 agent
 #   - 所有 agent 更新完成后，统一执行一次 multica daemon restart
+#   - openclaw / hermes 视为 agent，但安装步骤固定在 lark-cli 之前执行
 #
 # 调度：
 #   30 2 * * * /usr/bin/env bash /path/to/agent-weekly-update.sh
 #
 # 用法：
-#   bash agent-weekly-update.sh [--agents dsh|all|reasonix,codex,...] [--all]
+#   bash agent-weekly-update.sh [--agents dsh|all|reasonix,codex,...] [--all|--exists]
 #                              [--dry-run] [--force-rebuild] [--help]
 #
 # 环境变量：
@@ -503,6 +507,7 @@ DRY_RUN=0
 FORCE_REBUILD=0
 AGENTS=""          # 空 = 用默认（dsh）；具体由 resolve_agents 填充
 AGENTS_GIVEN=0     # 用户是否显式指定过 --agents/--only/--all
+EXISTS_ONLY=0      # --exists：只更新本机已安装的 agent
 SHOW_HELP=0
 
 failures=0
@@ -510,8 +515,10 @@ proxy_ok=0
 npm_missing_reported=0
 TIMEOUT_BIN=""
 
-# 可被 --agents 选择的 agent（顺序即安装顺序）
-ALL_AGENTS="reasonix codex claude dsh"
+# 可被 --agents 选择的 agent（顺序即安装顺序；--exists 也按此列表探测）
+ALL_AGENTS="reasonix codex claude dsh openclaw hermes"
+# 在 main 的工具循环里直接安装的 agent（openclaw/hermes 由后面的阶段函数按顺序执行）
+NPM_AGENT_TOOLS="reasonix codex claude dsh"
 DEFAULT_AGENTS="dsh"
 
 # ---------------------------------------------------------------------------
@@ -535,21 +542,23 @@ usage() {
 用法: bash agent-weekly-update.sh [选项]
 
 选项:
-  --agents <列表>    要更新哪些 agent，逗号分隔: reasonix,codex,claude,dsh
-                     默认 dsh；all 表示全部四个。dsh 会自动带上插件重建（runtime）
-  --all              等价于 --agents all（reasonix,codex,claude,dsh + 插件 + lark-cli + multica CLI）
+  --agents <列表>    要更新哪些 agent，逗号分隔: reasonix,codex,claude,dsh,openclaw,hermes
+                     默认 dsh；all 表示全部。dsh 会自动带上插件重建（runtime）
+  --all              等价于 --agents all（全部 agent + runtime + lark-cli + multica CLI）
+  --exists           只更新本机已安装的 agent（检测 reasonix/codex/claude/dsh/openclaw/hermes）
   --dry-run          只打印将要执行的命令与目标前缀，不做任何修改
   --force-rebuild    强制重装 dsh-multica-runtime 依赖并重新 build
   --help, -h         显示本帮助
 
-阶段顺序: reasonix -> codex -> claude -> dsh -> runtime -> lark-cli -> multica -> daemon restart
-附加阶段（可与 --agents 混写）: runtime / lark / multica；--all 会全部包含
+阶段顺序: reasonix -> codex -> claude -> dsh -> runtime -> openclaw -> hermes -> lark-cli -> multica -> daemon restart
+附加阶段（可与 --agents 混写）: runtime / openclaw / hermes / lark / multica；--all 会全部包含
 更新完成后统一执行一次 multica daemon restart，让 daemon 重新扫描到新版本 CLI
 日志文件: $LOG_FILE
 示例:
-  bash $(cd "$(dirname "$0")" && pwd)/agent-weekly-update.sh              # 只更新 dsh
+  bash $(cd "$(dirname "$0")" && pwd)/agent-weekly-update.sh              # 只更新 dsh + runtime
   bash $(cd "$(dirname "$0")" && pwd)/agent-weekly-update.sh --all        # 更新全部
   bash $(cd "$(dirname "$0")" && pwd)/agent-weekly-update.sh --agents codex,claude
+  bash $(cd "$(dirname "$0")" && pwd)/agent-weekly-update.sh --exists     # 只更新已安装的 agent
 调度示例: 30 2 * * * /usr/bin/env bash $(cd "$(dirname "$0")" && pwd)/agent-weekly-update.sh --all
 EOF
 }
@@ -566,6 +575,7 @@ parse_args() {
                 ;;
             --agents=*) AGENTS="${1#--agents=}"; AGENTS_GIVEN=1 ;;
             --all) AGENTS="all"; AGENTS_GIVEN=1 ;;
+            --exists) EXISTS_ONLY=1 ;;
             # --only 是旧参数名，保留兼容：同样可选 agent 名，另支持 runtime/multica/npm
             --only)
                 shift
@@ -584,12 +594,14 @@ parse_args() {
 # agent 选择
 # ---------------------------------------------------------------------------
 #
-# --agents 只描述「更新哪些 agent」，插件重建(runtime)与 multica CLI 是附加阶段：
-#   - 默认只更新 dsh；dsh 与本地插件版本强耦合，所以默认连插件重建一起做；
-#   - 选 all 时同时重建插件并升级 multica CLI（等价于旧的「全量」）；
-#   - 显式点名 multica/runtime/lark 时也接受，便于只做其中一项。
+# --agents 描述「更新哪些 agent」，另外还可显式点名 runtime / lark / multica：
+#   - 默认（无参数）只更新 dsh + runtime，然后统一重启 multica daemon；
+#   - --all 安装/更新全部 agent（reasonix/codex/claude/dsh/openclaw/hermes），
+#     并重建 runtime、更新 lark-cli 与 multica CLI；
+#   - --exists 探测本机已安装的 agent，只更新其中存在的那些（含缺失的 openclaw/hermes 不安装）；
+#   - openclaw / hermes 是合法 agent 名，也可单独 --agents openclaw,hermes。
 SELECTED_AGENTS=""   # 归一化后的 agent 列表（空格分隔）
-SELECTED_STAGES=""   # runtime / lark / multica
+SELECTED_STAGES=""   # runtime / openclaw / hermes / lark / multica
 
 is_known_agent() {
     case " $ALL_AGENTS " in
@@ -601,46 +613,84 @@ is_known_agent() {
 resolve_selection() {
     local raw names="" tok stages="" bad="" want_all=0
 
-    if [ "$AGENTS_GIVEN" = 0 ]; then
+    if [ "$EXISTS_ONLY" = 1 ]; then
+        # --exists：沿 ALL_AGENTS 逐个探测可执行文件；本地 ~/.local/bin 也算
+        # （resolve_selection 在 PATH 前置之前执行，必须显式检查该目录）。
+        # 注意：--exists 只更新已存在的 agent，不额外附带 runtime/lark/multica；
+        # 末尾仍统一执行 multica daemon restart。
+        for tok in $ALL_AGENTS; do
+            if command -v "$tok" >/dev/null 2>&1 || [ -x "$LOCAL_BIN/$tok" ]; then
+                names="$names $tok"
+            fi
+        done
+        names="${names# }"
+        if [ -n "$names" ]; then
+            log "==> --exists 检测到已安装的 agent: $names"
+        else
+            log "==> --exists 未检测到任何已安装的 agent（仅执行 multica daemon restart）"
+        fi
+        # 与显式 --agents 一样，由选中 agent 反推阶段（dsh -> runtime 等）
+        if [ -z "$names" ]; then
+            SELECTED_AGENTS=""
+            SELECTED_STAGES=""
+            return 0
+        fi
+    elif [ "$AGENTS_GIVEN" = 0 ]; then
         SELECTED_AGENTS="$DEFAULT_AGENTS"
-        SELECTED_STAGES="runtime lark"
+        SELECTED_STAGES="runtime"
         return 0
+    else
+        raw="$(printf '%s' "$AGENTS" | tr ',' ' ')"
+        for tok in $raw; do
+            case "$tok" in
+                all|npm) want_all=1 ;;
+                runtime) stages="$stages runtime" ;;
+                lark|lark-cli) stages="$stages lark" ;;
+                multica)  stages="$stages multica" ;;
+                *)
+                    if is_known_agent "$tok"; then
+                        case " $names " in
+                            *" $tok "*) ;;
+                            *) names="$names $tok" ;;
+                        esac
+                    else
+                        bad="$bad $tok"
+                    fi
+                    ;;
+            esac
+        done
+
+        if [ -n "$bad" ]; then
+            log "!! 未知 agent:${bad}（可选 agent: ${ALL_AGENTS} all；附加阶段: runtime lark multica）" >&2
+            return 1
+        fi
+
+        if [ "$want_all" = 1 ]; then
+            names="$ALL_AGENTS"
+            stages="$stages runtime lark multica"
+        fi
     fi
 
-    raw="$(printf '%s' "$AGENTS" | tr ',' ' ')"
-    for tok in $raw; do
-        case "$tok" in
-            all|npm) want_all=1 ;;
-            runtime) stages="$stages runtime" ;;
-            lark|lark-cli) stages="$stages lark" ;;
-            multica)  stages="$stages multica" ;;
-            *)
-                if is_known_agent "$tok"; then
-                    case " $names " in
-                        *" $tok "*) ;;
-                        *) names="$names $tok" ;;
-                    esac
-                else
-                    bad="$bad $tok"
-                fi
-                ;;
-        esac
-    done
-
-    if [ -n "$bad" ]; then
-        log "!! 未知 agent:${bad}（可选: reasonix codex claude dsh all）" >&2
-        return 1
-    fi
-
-    if [ "$want_all" = 1 ]; then
-        names="$ALL_AGENTS"
-        stages="$stages runtime lark multica"
-    fi
-
-    # 选了 dsh 就必须重建/注册插件，否则 dsh 升上去而 profile 仍指向旧 launcher
+    # 由选中的 agent 反推必须执行的阶段：
+    #   dsh -> runtime；openclaw -> openclaw 阶段；hermes -> hermes 阶段。
     case " $names " in
         *" dsh "*) case " $stages " in *" runtime "*) ;; *) stages="$stages runtime" ;; esac ;;
     esac
+    case " $names " in
+        *" openclaw "*) case " $stages " in *" openclaw "*) ;; *) stages="$stages openclaw" ;; esac ;;
+    esac
+    case " $names " in
+        *" hermes "*) case " $stages " in *" hermes "*) ;; *) stages="$stages hermes" ;; esac ;;
+    esac
+
+    # 统一成固定展示/执行顺序（main 的实际执行顺序由 stage_selected 调用点决定）
+    local ordered="" s
+    for s in runtime openclaw hermes lark multica; do
+        case " $stages " in
+            *" $s "*) ordered="$ordered $s" ;;
+        esac
+    done
+    stages="$ordered"
 
     SELECTED_AGENTS="${names# }"
     SELECTED_STAGES="${stages# }"
@@ -923,6 +973,22 @@ diagnose() {
             log "    $t: $(resolve_path "$bin")${ver:+ ($ver)}"
         fi
     done
+
+    bin="$(command -v openclaw 2>/dev/null)" || bin=""
+    if [ -z "$bin" ]; then
+        log "    openclaw: 未安装"
+    else
+        ver="$(openclaw_version)"
+        log "    openclaw: $(resolve_path "$bin")${ver:+ ($ver)}"
+    fi
+
+    bin="$(command -v hermes 2>/dev/null)" || bin=""
+    if [ -z "$bin" ]; then
+        log "    hermes: 未安装"
+    else
+        ver="$(hermes_version)"
+        log "    hermes: $(resolve_path "$bin")${ver:+ ($ver)}"
+    fi
 
     bin="$(command -v lark-cli 2>/dev/null)" || bin=""
     if [ -z "$bin" ]; then
@@ -1576,6 +1642,256 @@ ensure_runtime() {
 }
 
 # ---------------------------------------------------------------------------
+# openclaw（固定在 lark-cli 之前；缺失即装到 ~/.local + 自带 update）
+# ---------------------------------------------------------------------------
+#
+# 官方 npm 包 openclaw，装到当前用户 ~/.local（无需 sudo）。
+# 更新优先走自带的 `openclaw update --yes --json`：它检测安装类型、准备并切换
+# 新版本、执行 doctor 与 gateway 重启，失败可自动回滚。npm 默认作为回退：
+# 直接 `npm install -g openclaw@latest` 到 ~/.local。
+#
+# 两个要点：
+#   1. npm 11.16+ / 12 默认拦截 install scripts，而 openclaw 的 postinstall 负责
+#      整理内置插件 → 必须显式放行 --allow-scripts=openclaw；
+#   2. `openclaw update` 走 npm 时同样需要 npm_config_prefix=~/.local 与
+#      PATH 命中 ~/.local/bin/openclaw，否则可能装进别的全局前缀。
+OPENCLAW_NPM_PACKAGE="${OPENCLAW_NPM_PACKAGE:-openclaw}"
+
+openclaw_version() {
+    local bin
+    bin="$(command -v openclaw 2>/dev/null)" || return 0
+    "$bin" --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?' | head -n 1
+}
+
+# npm 安装/重装 openclaw 到 prefix（放行 postinstall）
+openclaw_npm_install() {
+    local secs="$1" prefix="$2"
+    retry_net "$secs" "npm install -g $OPENCLAW_NPM_PACKAGE@latest" \
+        npm install -g "$OPENCLAW_NPM_PACKAGE@latest" \
+        --registry="$NPM_REGISTRY" --prefix="$prefix" \
+        --allow-scripts="$OPENCLAW_NPM_PACKAGE"
+}
+
+# 用自带 update 升级（检测安装类型、校验并重启 gateway）。
+openclaw_self_update() {
+    local secs="$1" prefix="$2"
+    retry_net "$secs" "openclaw update" \
+        env npm_config_prefix="$prefix" npm_config_registry="$NPM_REGISTRY" \
+        openclaw update --yes --json
+}
+
+ensure_openclaw() {
+    local secs=1200
+
+    if ! command -v npm >/dev/null 2>&1; then
+        if [ "$npm_missing_reported" != 1 ]; then
+            npm_missing_reported=1
+            failures=$((failures + 1))
+            log "!! 未找到 npm：跳过 openclaw"
+        fi
+        return 0
+    fi
+
+    decide_install_plan openclaw
+    local mode="$PLAN_MODE" prefix="$PLAN_PREFIX" existing="$PLAN_EXISTING" real="$PLAN_REAL"
+    local old_prefix="$PLAN_OLD_PREFIX"
+    local before=""
+    [ -n "$existing" ] && before="$(openclaw_version)"
+
+    log "==> openclaw 安装方式=${mode}，prefix=$prefix"
+    if [ -n "$existing" ]; then
+        log "    现有命令: $existing -> ${real}（当前版本 ${before:-未知}）"
+    fi
+    [ "$mode" = migrate ] && log "    需要迁移到 ${LOCAL_PREFIX}（旧位置：${old_prefix:-非 npm 安装}）"
+
+    if [ "$DRY_RUN" = 1 ]; then
+        if [ "$mode" != local ]; then
+            [ "$mode" = migrate ] && [ -n "$old_prefix" ] && \
+                log "[dry-run] 将执行: npm uninstall -g $OPENCLAW_NPM_PACKAGE --prefix=$old_prefix"
+            log "[dry-run] 将执行: npm install -g $OPENCLAW_NPM_PACKAGE@latest --registry=$NPM_REGISTRY --prefix=$prefix --allow-scripts=$OPENCLAW_NPM_PACKAGE"
+        fi
+        log "[dry-run] 将执行: npm_config_prefix=$prefix npm_config_registry=$NPM_REGISTRY openclaw update --yes --json"
+        return 0
+    fi
+
+    # 缺失或装在别处：先归位到 ~/.local（与其他 agent 一样只保留一份）
+    if [ "$mode" != local ]; then
+        if [ "$mode" = migrate ] && [ -n "$old_prefix" ]; then
+            if uninstall_npm_pkg "$OPENCLAW_NPM_PACKAGE" "$old_prefix"; then
+                log "==> 已从 $old_prefix 卸载 $OPENCLAW_NPM_PACKAGE"
+            else
+                log "!! 旧位置 $old_prefix 未能卸载，安装后可能出现两份并存"
+            fi
+        fi
+        if ! openclaw_npm_install "$secs" "$prefix"; then
+            failures=$((failures + 1))
+            log "!! openclaw 安装失败"
+            return 0
+        fi
+        # 旧位置不是 npm 管理的（standalone/brew 单文件）：把旧命令路径改指向新装 bin
+        if [ "$mode" = migrate ] && [ -z "$old_prefix" ]; then
+            takeover_cmd openclaw "$existing"
+        fi
+    fi
+
+    # 让 shell 内 command -v 命中 ~/.local 里的那份
+    case ":$PATH:" in
+        "$LOCAL_BIN:"*) ;;
+        *) PATH="$LOCAL_BIN:$PATH" ;;
+    esac
+    export PATH
+
+    if ! command -v openclaw >/dev/null 2>&1; then
+        failures=$((failures + 1))
+        log "!! openclaw 安装后不在 PATH 上"
+        return 0
+    fi
+
+    # 自带 update：升级 CLI（并完成插件/gateway 收尾）
+    if openclaw update --help >/dev/null 2>&1; then
+        if ! openclaw_self_update "$secs" "$prefix"; then
+            log "!! openclaw update 失败，改用 npm 重装到 ${prefix}"
+            if openclaw_npm_install "$secs" "$prefix"; then
+                log "==> npm 已重装 openclaw，再试一次自带 update"
+                openclaw_self_update "$secs" "$prefix" || \
+                    log "!! openclaw update 仍失败：CLI 可能是新版但后置检查未完成"
+            else
+                failures=$((failures + 1))
+                log "!! openclaw 重装失败"
+                return 0
+            fi
+        fi
+    else
+        log "==> 当前 openclaw 不支持 update 子命令，改用 npm 安装 latest"
+        if openclaw_npm_install "$secs" "$prefix"; then
+            openclaw_self_update "$secs" "$prefix" || \
+                log "!! openclaw update 仍不可用，跳过 CLI 自带升级"
+        else
+            failures=$((failures + 1))
+            log "!! openclaw 更新失败"
+            return 0
+        fi
+    fi
+
+    local after
+    after="$(openclaw_version)"
+    log "==> openclaw 版本: ${before:-(未安装)} -> ${after:-(未知)}（命令 $(command -v openclaw 2>/dev/null || echo 未找到)）"
+
+    verify_tool_in_local openclaw "$existing"
+}
+
+# ---------------------------------------------------------------------------
+# hermes（固定在 lark-cli 之前；官方安装器 / 自带 update，装到当前用户）
+# ---------------------------------------------------------------------------
+#
+# Hermes Agent 的官方分发是源码安装器（install.sh / install.ps1）：默认
+# HERMES_HOME=~/.hermes，源码检出在 ~/.hermes/hermes-agent，启动器发布到
+# ~/.local/bin/hermes（Windows 为 HERMES_HOME\bin）。更新由自带的
+# `hermes update --yes` 完成（stable 通道、可回退）；失败或缺失时重跑官方
+# 安装器即可修复/安装（--non-interactive 避免任何交互提示）。
+#
+# 注意：不要把 Hermes 当成普通 npm 工具；npm 上的 hermes-agent 是社区桥接包，
+# 官方文档以 install.sh + `hermes update` 为准。
+HERMES_HOME="${HERMES_HOME:-$HOME_DIR/.hermes}"
+HERMES_INSTALL_URL="${HERMES_INSTALL_URL:-https://hermesagent.com/install.sh}"
+
+hermes_version() {
+    local bin
+    bin="$(command -v hermes 2>/dev/null)" || return 0
+    "$bin" --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?' | head -n 1
+}
+
+# 官方安装器：缺失即装，也用于 update 失败后的回退/修复。
+hermes_run_installer() {
+    local secs="$1"
+    retry_net "$secs" "hermes install.sh" \
+        env HERMES_HOME="$HERMES_HOME" \
+        bash -c "curl -fsSL $HERMES_INSTALL_URL | bash -s -- --non-interactive"
+}
+
+# 自带 update：非交互升级源码检出、依赖与启动器。
+hermes_self_update() {
+    local secs="$1"
+    retry_net "$secs" "hermes update" \
+        env HERMES_HOME="$HERMES_HOME" \
+        hermes update --yes
+}
+
+ensure_hermes() {
+    local secs=1800
+    local existing before=""
+    existing="$(command -v hermes 2>/dev/null)" || existing=""
+    [ -n "$existing" ] && before="$(hermes_version)"
+
+    if [ -z "$existing" ]; then
+        log "==> hermes 未安装，运行官方安装器（HERMES_HOME=${HERMES_HOME}）"
+    else
+        log "==> hermes 现有命令: ${existing}（当前版本 ${before:-未知}）"
+    fi
+
+    if [ "$DRY_RUN" = 1 ]; then
+        if [ -n "$existing" ]; then
+            log "[dry-run] 将执行: HERMES_HOME=$HERMES_HOME hermes update --yes"
+        else
+            log "[dry-run] 将执行: HERMES_HOME=$HERMES_HOME curl -fsSL $HERMES_INSTALL_URL | bash -s -- --non-interactive"
+        fi
+        return 0
+    fi
+
+    # 已有安装：优先自带 update；不支持或失败则回退官方安装器修复。
+    if [ -n "$existing" ]; then
+        if hermes update --help >/dev/null 2>&1; then
+            if ! hermes_self_update "$secs"; then
+                log "!! hermes update 失败，改用官方安装器修复/更新"
+                if ! hermes_run_installer "$secs"; then
+                    failures=$((failures + 1))
+                    log "!! hermes 官方安装器失败"
+                    return 0
+                fi
+            fi
+        else
+            log "==> 当前 hermes 不支持 update 子命令，运行官方安装器更新"
+            if ! hermes_run_installer "$secs"; then
+                failures=$((failures + 1))
+                log "!! hermes 官方安装器失败"
+                return 0
+            fi
+        fi
+    else
+        if ! hermes_run_installer "$secs"; then
+            failures=$((failures + 1))
+            log "!! hermes 官方安装器失败"
+            return 0
+        fi
+    fi
+
+    # 官方安装器把启动器发布到 ~/.local/bin；确保本脚本命中那一份
+    case ":$PATH:" in
+        "$LOCAL_BIN:"*) ;;
+        *) PATH="$LOCAL_BIN:$PATH" ;;
+    esac
+    export PATH
+
+    if ! command -v hermes >/dev/null 2>&1; then
+        failures=$((failures + 1))
+        log "!! hermes 安装/更新后不在 PATH 上"
+        return 0
+    fi
+
+    # 旧位置不是 ~/.local/bin 的启动器：改指向 ~/.local/bin/hermes（可写才接管）
+    if [ -n "$existing" ] && [ -x "$LOCAL_BIN/hermes" ] && \
+       [ "$(resolve_path "$existing")" != "$(resolve_path "$LOCAL_BIN/hermes")" ]; then
+        takeover_cmd hermes "$existing" "$LOCAL_BIN/hermes"
+    fi
+
+    local after
+    after="$(hermes_version)"
+    log "==> hermes 版本: ${before:-(未安装)} -> ${after:-(未知)}（命令 $(command -v hermes 2>/dev/null || echo 未找到)）"
+
+    verify_tool_in_local hermes "$existing"
+}
+
+# ---------------------------------------------------------------------------
 # lark-cli（固定在 multica 之前；缺失即装 + 当前用户 ~/.local 内更新）
 # ---------------------------------------------------------------------------
 #
@@ -1968,6 +2284,7 @@ main() {
     local argdesc=""
     [ "$DRY_RUN" = 1 ] && argdesc="dry-run "
     [ "$FORCE_REBUILD" = 1 ] && argdesc="${argdesc}force-rebuild "
+    [ "$EXISTS_ONLY" = 1 ] && argdesc="${argdesc}exists "
     log "==> 参数: ${argdesc}（解析 agent 选择）"
 
     # agent 选择必须在任何安装动作之前定下来：默认只有 dsh
@@ -1995,7 +2312,7 @@ main() {
     diagnose
 
     local t
-    for t in $ALL_AGENTS; do
+    for t in $NPM_AGENT_TOOLS; do
         tool_selected "$t" || continue
         case "$t" in
             reasonix) ensure_npm_tool reasonix reasonix 600 ;;
@@ -2007,6 +2324,8 @@ main() {
     done
 
     stage_selected runtime && ensure_runtime
+    stage_selected openclaw && ensure_openclaw
+    stage_selected hermes && ensure_hermes
     stage_selected lark && ensure_lark
     stage_selected multica && ensure_multica
 

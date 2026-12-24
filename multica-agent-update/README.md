@@ -19,6 +19,8 @@
 | codex | `npm install -g @openai/codex@latest` |
 | claude | `npm install -g @anthropic-ai/claude-code@latest --allow-scripts=@anthropic-ai/claude-code` |
 | dsh | `npm install -g @deepseek-ai/dsh@latest`（2026-12-19 起，不再按插件范围选版；见下节） |
+| openclaw | `npm install -g openclaw@latest --allow-scripts=openclaw`（缺失/迁移时）+ `openclaw update --yes --json`（日常升级）；固定在 lark-cli 之前 |
+| hermes | 官方安装器 `curl …/install.sh \| bash -s -- --non-interactive`（缺失/修复时）+ `hermes update --yes`（日常升级）；固定在 lark-cli 之前 |
 | lark-cli | `npm install -g @larksuite/cli@latest`（缺失/迁移时）+ `lark-cli update --json`（日常升级与 skills 同步）；见下 |
 | multica | **npm 上没有官方包**，仍走官方 `install.sh`（GitHub Releases 二进制）；见下 |
 
@@ -171,13 +173,43 @@ dsh 固定安装 **npm `latest`**（2026-12-19 起）：
 插件已随之把 devDependencies 升到 `0.3.0-rc.4`、插件版本号 bump 到 `0.3.0-rc.4`，
 `pnpm check` 51 项测试全部通过。
 
+## openclaw / hermes 阶段（2026-12-24 新增，固定在 lark-cli 之前）
+
+需求：把 `openclaw` 与 `hermes` 也纳入自动升级，且两者都必须在 **`lark-cli` 更新之前**
+完成。阶段顺序为 `… -> runtime -> openclaw -> hermes -> lark-cli -> multica`；
+`openclaw` / `hermes` 视为 agent 名：`--all` 会安装/更新它们，`--exists` 只在
+本机已经装了对应命令时才更新；`--agents openclaw,hermes` 可单独指定。
+
+- **openclaw**：官方 npm 包 `openclaw`，装到当前用户 `~/.local`（可执行文件
+  `~/.local/bin/openclaw`）。
+  - 缺失/迁移：`npm install -g openclaw@latest --prefix=~/.local
+    --allow-scripts=openclaw`；postinstall 需要放行（npm 11.16+/12 默认拦截）。
+    旧位置（如 Homebrew）先卸载；非 npm 管理的旧命令用接管方式改指向新装 bin。
+  - 日常升级：优先 `npm_config_prefix=~/.local npm_config_registry=… openclaw
+    update --yes --json`（自带安装类型检测、校验与 gateway 收尾）；失败时用
+    `npm install -g openclaw@latest` 重装再试一次。旧版没有 `update` 时先 npm
+    安装 latest。
+- **hermes**：官方分发是源码安装器，不是 npm 包（npm 上的 `hermes-agent`
+  只是社区桥接包）。默认 `HERMES_HOME=~/.hermes`（Windows 为
+  `%LOCALAPPDATA%\hermes`），源码检出 `~/.hermes/hermes-agent`，启动器发布到
+  `~/.local/bin/hermes`。
+  - 缺失/修复：`curl -fsSL https://hermesagent.com/install.sh | bash -s --
+    --non-interactive`（Windows 用 `install.ps1` 的 `-NonInteractive`）。
+  - 日常升级：优先 `hermes update --yes`（stable 通道，可回退）；不支持
+    `update` 或执行失败时重跑官方安装器修复。升级后如启动器落在别处，接管到
+    `~/.local/bin/hermes`。
+- **可用环境变量**：`OPENCLAW_NPM_PACKAGE`（默认 `openclaw`）、`HERMES_HOME`
+  （默认 `~/.hermes`）、`HERMES_INSTALL_URL` / `HERMES_INSTALL_PS1_URL`
+  （默认 `https://hermesagent.com/install.sh` / `install.ps1`）。
+
 ## lark-cli 阶段（2026-12-19 新增，固定在 multica 之前）
 
 需求：`lark-cli` 缺失时主动安装；已装时能在**当前用户**下更新；整体放在
 `multica update` 之前执行。
 
-- **阶段位置**：`… -> runtime -> lark-cli -> multica -> daemon restart`。
-  不带参数（默认 dsh + runtime）与 `--all` 都包含 lark 阶段；也可用
+- **阶段位置**：`… -> runtime -> openclaw -> hermes -> lark-cli -> multica -> daemon restart`。
+  `--all` 包含 openclaw / hermes / lark 阶段，`--agents openclaw,hermes` 只跑对应阶段；
+  默认（不带参数）只有 `dsh + runtime`，不包含 lark / openclaw / hermes；也可用
   `--agents lark` / `--only lark` 只做 lark-cli，`lark-cli` 是 `lark` 的别名。
 - **当前用户安装**：装到 `~/.local`（`npm --prefix ~/.local`），与其他 agent
   一致：不在 `~/.local` 的旧安装（如 Homebrew 的 `/opt/homebrew`）先卸载再迁移；
@@ -222,14 +254,20 @@ tests/run-all.sh                一键跑全部
 # 全部验证
 bash tests/run-all.sh
 
-# 默认只更新 dsh（会自动重建/注册本地插件）
+# 默认只更新 dsh + runtime（会自动重建/注册本地插件），之后重启 multica
 bash agent-weekly-update.sh
 
-# 更新全部（reasonix / codex / claude / dsh + 插件 + lark-cli + multica CLI）
+# 更新全部（reasonix / codex / claude / dsh / openclaw / hermes + 插件 + lark-cli + multica CLI）
 bash agent-weekly-update.sh --all
 
 # 只更新指定 agent（逗号分隔）
 bash agent-weekly-update.sh --agents codex,claude
+
+# 只更新指定 openclaw / hermes
+bash agent-weekly-update.sh --agents openclaw,hermes
+
+# 检查本机已安装的 agent，只更新其中存在的那些
+bash agent-weekly-update.sh --exists
 
 # 预览会装哪个 dsh 版本（不会真的安装）
 bash agent-weekly-update.sh --dry-run
@@ -248,10 +286,14 @@ DSH_VERSION=0.3.0-rc.4 bash agent-weekly-update.sh --only dsh
 
 | 用法 | 效果 |
 |---|---|
-| `agent-weekly-update.sh`（不带参数） | **默认只更新 dsh**，并重建/注册 dsh-multica-runtime |
+| `agent-weekly-update.sh`（不带参数） | **默认只更新 dsh + runtime**，之后重启 multica |
 | `--agents dsh` | 同上，显式写法 |
-| `--agents all` / `--all` | reasonix + codex + claude + dsh + 插件 + lark-cli + multica CLI |
+| `--agents all` / `--all` | reasonix + codex + claude + dsh + 插件 + openclaw + hermes + lark-cli + multica CLI |
 | `--agents codex,claude` | 只更新这两个；不重建插件 |
+| `--agents openclaw` / `--only openclaw` | 只更新 openclaw（缺失即装） |
+| `--agents hermes` / `--only hermes` | 只更新 hermes（缺失即装 / 官方安装器修复） |
+| `--agents openclaw,hermes` | 只更新 openclaw 和 hermes |
+| `--exists` | 检查本机已安装的 agent，只更新已存在的（不安装缺失的）；之后重启 multica |
 | `--agents lark` / `--only lark-cli` | 只更新 lark-cli（缺失即装） |
 | `--agents multica` | 只升级 multica CLI |
 | `--only ...` | 旧参数名，语义与 `--agents` 相同（保留兼容） |
@@ -260,8 +302,9 @@ DSH_VERSION=0.3.0-rc.4 bash agent-weekly-update.sh --only dsh
 
 - **选了 dsh 就自动带插件重建**：dsh 与本地插件的 `engines.dsh` 强耦合，只升 CLI
   不重建插件会留下「CLI 新、launcher 旧」的脱节状态。
-- **默认（不带参数）包含 lark 阶段**：默认 `dsh + runtime + lark`，其中 lark 在
-  runtime 之后、multica 之前执行。`--all` 额外包含 multica CLI。
+- **默认（不带参数）只有 `dsh + runtime`**：不再包含 openclaw / hermes / lark；
+  `--all` 才包含全部 agent 和 lark-cli / multica CLI。
+- **所有模式末尾都会重启 multica**（`multica daemon restart` / `start`），无论选了哪些 agent。
 - **未知 agent 名直接报错退出**（退出码 1），不会静默跳过。
 
 ### 统一 daemon restart

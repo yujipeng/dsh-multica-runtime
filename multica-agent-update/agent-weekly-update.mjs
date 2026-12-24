@@ -4,6 +4,8 @@
  *
  * 覆盖：reasonix / codex / claude / dsh（npm 全局安装）
  *       dsh-multica-runtime（本地插件：安装、构建、注册、冒烟）
+ *       openclaw（npm 全局安装到 ~/.local，自带 update 升级，位于 lark-cli 之前）
+ *       hermes（官方安装器 / 自带 update 升级到当前用户，位于 lark-cli 之前）
  *       lark-cli（缺失即装到 ~/.local，自带 update 同步 skills，位于 multica 之前）
  *       multica（CLI 安装/升级 + 自托管配置 + daemon 状态/启停）
  *
@@ -12,8 +14,9 @@
  *   - 单步失败只计数，不中断后续步骤；末尾有失败则 exit 1
  *   - 代理默认不用；网络步骤直连失败且本机代理可达时，带代理重试一次
  *   - 代理只注入子进程 env，绝不写入本进程 env，避免 daemon 继承（2026-09-23 教训）
- *   - 默认只更新 dsh；用 --agents 选择其它 agent，--all 更新全部
+ *   - 默认只更新 dsh + runtime；--all 更新全部；--exists 只更新已安装的 agent
  *   - 所有 agent 更新完成后，统一执行一次 multica daemon restart
+ *   - openclaw / hermes 视为 agent，但安装步骤固定在 lark-cli 之前执行
  *
  * 调度方式：
  *   macOS / Linux（crontab，每天 02:30）：
@@ -22,7 +25,7 @@
  *     schtasks /create /tn AgentWeeklyUpdate /tr "node C:\path\to\agent-weekly-update.mjs --all" /sc daily /st 02:30
  *
  * 用法：
- *   node agent-weekly-update.mjs [--agents dsh|all|reasonix,codex,...] [--all]
+ *   node agent-weekly-update.mjs [--agents dsh|all|reasonix,codex,...] [--all|--exists]
  *                               [--dry-run] [--force-rebuild] [--help]
  *
  * 环境变量（均可选）：
@@ -541,13 +544,14 @@ const opts = {
   dryRun: false,
   agents: null,        // Set<string> | null：要更新的 agent；null 表示用默认（dsh）
   agentsGiven: false,  // 是否显式给过 --agents/--all/--only
-  stages: new Set(),   // 附加阶段：runtime / lark / multica
+  existsOnly: false,   // --exists：只更新本机已安装的 agent
+  stages: new Set(),   // 附加阶段：runtime / openclaw / hermes / lark / multica
   forceRebuild: false,
   help: false,
 };
 
-// 可被 --agents 选择的 agent（顺序即安装顺序）与默认值
-const ALL_AGENTS = ['reasonix', 'codex', 'claude', 'dsh'];
+// 可被 --agents 选择的 agent（顺序即安装顺序；--exists 也按此列表探测）与默认值
+const ALL_AGENTS = ['reasonix', 'codex', 'claude', 'dsh', 'openclaw', 'hermes'];
 const DEFAULT_AGENTS = ['dsh'];
 
 let failures = 0;
@@ -908,22 +912,24 @@ function printHelp() {
   const text = `用法: node agent-weekly-update.mjs [选项]
 
 选项:
-  --agents <列表>    要更新哪些 agent，逗号分隔: reasonix,codex,claude,dsh
-                     默认 dsh；all 表示全部四个。dsh 会自动带上插件重建（runtime）
-  --all              等价于 --agents all（reasonix,codex,claude,dsh + 插件 + lark-cli + multica CLI）
+  --agents <列表>    要更新哪些 agent，逗号分隔: reasonix,codex,claude,dsh,openclaw,hermes
+                     默认 dsh；all 表示全部。dsh 会自动带上插件重建（runtime）
+  --all              等价于 --agents all（全部 agent + runtime + lark-cli + multica CLI）
+  --exists           只更新本机已安装的 agent（检测 reasonix/codex/claude/dsh/openclaw/hermes）
   --dry-run          只打印将要执行的命令与目标前缀，不做任何修改
   --force-rebuild    强制重装 dsh-multica-runtime 依赖并重新 build
   --help, -h         显示本帮助
 
-阶段顺序: reasonix -> codex -> claude -> dsh -> runtime -> lark-cli -> multica -> daemon restart
-附加阶段（可与 --agents 混写）: runtime / lark / multica；--all 会全部包含
+阶段顺序: reasonix -> codex -> claude -> dsh -> runtime -> openclaw -> hermes -> lark-cli -> multica -> daemon restart
+附加阶段（可与 --agents 混写）: runtime / openclaw / hermes / lark / multica；--all 会全部包含
 更新完成后统一执行一次 multica daemon restart，让 daemon 重新扫描到新版本 CLI
 日志文件: ${LOG_FILE}
 
 示例:
-  node ${path.resolve(process.argv[1] || '')}                       # 只更新 dsh
+  node ${path.resolve(process.argv[1] || '')}                       # 只更新 dsh + runtime
   node ${path.resolve(process.argv[1] || '')} --all                 # 更新全部
   node ${path.resolve(process.argv[1] || '')} --agents codex,claude
+  node ${path.resolve(process.argv[1] || '')} --exists              # 只更新已安装的 agent
 
 调度示例:
   macOS/Linux: 30 2 * * * /usr/bin/env node ${path.resolve(process.argv[1] || '')} --all
@@ -957,6 +963,8 @@ function parseArgs(argv) {
       setAgents(arg.slice('--agents='.length));
     } else if (arg === '--all') {
       setAgents('all');
+    } else if (arg === '--exists') {
+      opts.existsOnly = true;
     // --only 是旧参数名，保留兼容：同样可选 agent 名，另支持 runtime/multica/npm
     } else if (arg === '--only') {
       setAgents(argv[i + 1]);
@@ -974,9 +982,25 @@ function parseArgs(argv) {
  * 返回 false 表示给了未知名字（调用方应中止）。
  */
 function resolveSelection() {
+  // --exists：只更新本机已安装的 agent（不额外附带 runtime/lark/multica）。
+  // resolveSelection 在 ensureLocalBinOnPath 之前执行，所以显式检查 LOCAL_BIN。
+  if (opts.existsOnly) {
+    const found = ALL_AGENTS.filter((name) =>
+      Boolean(which(name)) || isExecutableFile(localBinFor(name)));
+    if (found.length > 0) {
+      log(`==> --exists 检测到已安装的 agent: ${found.join(' ')}`);
+    } else {
+      log('==> --exists 未检测到任何已安装的 agent（仅执行 multica daemon restart）');
+    }
+    opts.selectedAgents = found;
+    opts.stages = new Set();
+    deriveStages(found, opts.stages);
+    return true;
+  }
+
   if (!opts.agentsGiven || !opts.agents || opts.agents.size === 0) {
     opts.selectedAgents = [...DEFAULT_AGENTS];
-    opts.stages = new Set(['runtime', 'lark']);
+    opts.stages = new Set(['runtime']);
     return true;
   }
 
@@ -1009,15 +1033,22 @@ function resolveSelection() {
     stages.add('multica');
   }
 
-  // 选了 dsh 就必须重建/注册插件，否则 dsh 升上去而 profile 仍指向旧 launcher
-  if (wanted.has('dsh')) stages.add('runtime');
-
   opts.selectedAgents = ALL_AGENTS.filter((a) => wanted.has(a));
+  // 由选中的 agent 反推必须执行的阶段：
+  //   dsh -> runtime；openclaw -> openclaw；hermes -> hermes。
+  deriveStages(opts.selectedAgents, stages);
   opts.stages = stages;
   return true;
 }
 
-/** 附加阶段（runtime / lark / multica）是否选中 */
+/** 由选中的 agent 反推附加阶段（openclaw/hermes 也是 stage，由 main 按顺序调用） */
+function deriveStages(agents, stages) {
+  if (agents.includes('dsh')) stages.add('runtime');
+  if (agents.includes('openclaw')) stages.add('openclaw');
+  if (agents.includes('hermes')) stages.add('hermes');
+}
+
+/** 附加阶段（runtime / openclaw / hermes / lark / multica）是否选中 */
 function selectedStage(stage) {
   return opts.stages.has(stage);
 }
@@ -1072,6 +1103,14 @@ async function diagnose() {
   const lark = which('lark-cli');
   const larkVer = lark ? larkCliVersion() : null;
   log(`    lark-cli: ${lark ? `${realpathSafe(lark)}${larkVer ? ` (${larkVer})` : ''}` : '未安装'}`);
+
+  for (const extra of [
+    { name: 'openclaw', version: openclawVersion() },
+    { name: 'hermes', version: hermesVersion() },
+  ]) {
+    const bin = which(extra.name);
+    log(`    ${extra.name}: ${bin ? `${realpathSafe(bin)}${extra.version ? ` (${extra.version})` : ''}` : '未安装'}`);
+  }
 
   const multica = which('multica');
   log(`    multica: ${multica ? `${realpathSafe(multica)}${versionOf('multica') ? ` (${versionOf('multica')})` : ''}` : '未安装'}`);
@@ -1772,6 +1811,295 @@ async function ensureRuntime() {
 }
 
 // ---------------------------------------------------------------------------
+// openclaw（固定在 lark-cli 之前；缺失即装到 ~/.local + 自带 update）
+// ---------------------------------------------------------------------------
+//
+// 官方 npm 包 openclaw，装到当前用户 ~/.local（无需 sudo）。
+// 更新优先走自带的 `openclaw update --yes --json`：它检测安装类型、准备并切换
+// 新版本、执行 doctor 与 gateway 重启，失败可自动回滚。npm 作为回退：
+// 直接 `npm install -g openclaw@latest` 到 ~/.local。
+//
+// 两个要点：
+//   1. npm 11.16+ / 12 默认拦截 install scripts，而 openclaw 的 postinstall 负责
+//      整理内置插件 → 必须显式放行 --allow-scripts=openclaw；
+//   2. `openclaw update` 走 npm 时同样需要 npm_config_prefix=~/.local 与
+//      PATH 命中 ~/.local/bin/openclaw，否则可能装进别的全局前缀。
+const OPENCLAW_NPM_PACKAGE = process.env.OPENCLAW_NPM_PACKAGE || 'openclaw';
+
+/** 当前 openclaw 版本号（取不到返回 null） */
+function openclawVersion() {
+  const bin = which('openclaw');
+  if (!bin) return null;
+  const out = syncRun(bin, ['--version'], 20000).stdout;
+  const m = out.match(/\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?/);
+  return m ? m[0] : null;
+}
+
+/** npm 安装/重装 openclaw 到 prefix（放行 postinstall） */
+async function openclawNpmInstall(prefix) {
+  const npm = which('npm');
+  if (!npm) {
+    ensureNpmToolUnavailableNotice();
+    return false;
+  }
+  const r = await withProxyRetry(
+    (env) => run(npm, [
+      'install', '-g', `${OPENCLAW_NPM_PACKAGE}@latest`,
+      `--registry=${NPM_REGISTRY}`, `--prefix=${prefix}`,
+      `--allow-scripts=${OPENCLAW_NPM_PACKAGE}`,
+    ], { env, timeoutMs: 1200000 }),
+    `npm install -g ${OPENCLAW_NPM_PACKAGE}@latest`,
+  );
+  return r.code === 0;
+}
+
+/** 用自带 update 升级（检测安装类型、校验并重启 gateway）。 */
+async function openclawSelfUpdate(prefix) {
+  return withProxyRetry(
+    (env) => run('openclaw', ['update', '--yes', '--json'], {
+      env: {
+        ...env,
+        npm_config_prefix: prefix,
+        npm_config_registry: NPM_REGISTRY,
+      },
+      timeoutMs: 1800000,
+    }),
+    'openclaw update',
+  );
+}
+
+async function ensureOpenclaw() {
+  const npm = which('npm');
+  if (!npm && !which('openclaw')) {
+    ensureNpmToolUnavailableNotice();
+    return;
+  }
+
+  const plan = decideInstallPlan('openclaw');
+  const before = plan.existing ? openclawVersion() : null;
+
+  log(`==> openclaw 安装方式=${plan.mode}，prefix=${plan.prefix}`);
+  if (plan.existing) log(`    现有命令: ${plan.existing} -> ${plan.real}（当前版本 ${before || '未知'}）`);
+  if (plan.mode === 'migrate') {
+    log(`    需要迁移到 ${LOCAL_PREFIX}（旧位置：${plan.oldPrefix || '非 npm 安装'}）`);
+  }
+
+  if (opts.dryRun) {
+    if (plan.mode !== 'local') {
+      if (plan.mode === 'migrate' && plan.oldPrefix) {
+        log(`[dry-run] 将执行: npm uninstall -g ${OPENCLAW_NPM_PACKAGE} --prefix=${plan.oldPrefix}`);
+      }
+      log(`[dry-run] 将执行: npm install -g ${OPENCLAW_NPM_PACKAGE}@latest --registry=${NPM_REGISTRY} --prefix=${plan.prefix} --allow-scripts=${OPENCLAW_NPM_PACKAGE}`);
+    }
+    log(`[dry-run] 将执行: npm_config_prefix=${plan.prefix} npm_config_registry=${NPM_REGISTRY} openclaw update --yes --json`);
+    return;
+  }
+
+  // 缺失或装在别处：先归位到 ~/.local（与其他 agent 一样只保留一份）
+  if (plan.mode !== 'local') {
+    if (plan.mode === 'migrate' && plan.oldPrefix) {
+      if (await uninstallNpmPkg(OPENCLAW_NPM_PACKAGE, plan.oldPrefix)) {
+        log(`==> 已从 ${plan.oldPrefix} 卸载 ${OPENCLAW_NPM_PACKAGE}`);
+      } else {
+        log(`!! 旧位置 ${plan.oldPrefix} 未能卸载，安装后可能出现两份并存`);
+      }
+    }
+    if (!(await openclawNpmInstall(plan.prefix))) {
+      failures += 1;
+      log('!! openclaw 安装失败');
+      return;
+    }
+    // 旧位置不是 npm 管理的（standalone/brew 单文件）：把旧命令路径改指向新装 bin
+    if (plan.mode === 'migrate' && !plan.oldPrefix) {
+      await takeoverCommand('openclaw', plan.existing);
+    }
+  }
+
+  // 让 shell 内 command -v 命中 ~/.local 里的那份
+  ensureLocalBinOnPath();
+
+  if (!which('openclaw')) {
+    failures += 1;
+    log('!! openclaw 安装后不在 PATH 上');
+    return;
+  }
+
+  // 自带 update：升级 CLI（并完成插件/gateway 收尾）
+  const probe = await run('openclaw', ['update', '--help'], {
+    env: baseEnv(), timeoutMs: 30000, capture: true,
+  });
+  if (probe.code === 0) {
+    let upd = await openclawSelfUpdate(plan.prefix);
+    if (upd.code !== 0) {
+      log(`!! openclaw update 失败，改用 npm 重装到 ${plan.prefix}`);
+      if (await openclawNpmInstall(plan.prefix)) {
+        log('==> npm 已重装 openclaw，再试一次自带 update');
+        upd = await openclawSelfUpdate(plan.prefix);
+        if (upd.code !== 0) log('!! openclaw update 仍失败：CLI 可能是新版但后置检查未完成');
+      } else {
+        failures += 1;
+        log('!! openclaw 重装失败');
+        return;
+      }
+    }
+  } else {
+    log('==> 当前 openclaw 不支持 update 子命令，改用 npm 安装 latest');
+    if (await openclawNpmInstall(plan.prefix)) {
+      const upd = await openclawSelfUpdate(plan.prefix);
+      if (upd.code !== 0) log('!! openclaw update 仍不可用，跳过 CLI 自带升级');
+    } else {
+      failures += 1;
+      log('!! openclaw 更新失败');
+      return;
+    }
+  }
+
+  const after = openclawVersion();
+  log(`==> openclaw 版本: ${before || '(未安装)'} -> ${after || '(未知)'}` +
+      `（命令 ${which('openclaw') || '未找到'}）`);
+  verifyToolInLocal('openclaw', plan.existing);
+}
+
+// ---------------------------------------------------------------------------
+// hermes（固定在 lark-cli 之前；官方安装器 / 自带 update，装到当前用户）
+// ---------------------------------------------------------------------------
+//
+// Hermes Agent 的官方分发是源码安装器（install.sh / install.ps1）：默认
+// HERMES_HOME=~/.hermes，源码检出在 ~/.hermes/hermes-agent，启动器发布到
+// ~/.local/bin/hermes（Windows 为 HERMES_HOME\bin）。更新由自带的
+// `hermes update --yes` 完成（stable 通道、可回退）；失败或缺失时重跑官方
+// 安装器即可修复/安装（--non-interactive 避免任何交互提示）。
+//
+// 注意：不要把 Hermes 当成普通 npm 工具；npm 上的 hermes-agent 是社区桥接包，
+// 官方文档以 install.sh + `hermes update` 为准。
+const HERMES_HOME = process.env.HERMES_HOME ||
+  (IS_WIN
+    ? path.join(process.env.LOCALAPPDATA || path.join(HOME, 'AppData', 'Local'), 'hermes')
+    : path.join(HOME, '.hermes'));
+const HERMES_INSTALL_URL = process.env.HERMES_INSTALL_URL || 'https://hermesagent.com/install.sh';
+const HERMES_INSTALL_PS1_URL = process.env.HERMES_INSTALL_PS1_URL || 'https://hermesagent.com/install.ps1';
+
+/** 当前 hermes 版本号（取不到返回 null） */
+function hermesVersion() {
+  const bin = which('hermes');
+  if (!bin) return null;
+  const out = syncRun(bin, ['--version'], 20000).stdout;
+  const m = out.match(/\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?/);
+  return m ? m[0] : null;
+}
+
+/** 官方安装器：缺失即装，也用于 update 失败后的回退/修复。 */
+async function hermesRunInstaller() {
+  if (IS_WIN) {
+    const ps = which('powershell.exe') || which('powershell') || 'powershell.exe';
+    return withProxyRetry(
+      (env) => run(ps, [
+        '-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command',
+        `irm ${HERMES_INSTALL_PS1_URL} | iex`,
+      ], { env: { ...env, HERMES_HOME }, timeoutMs: 1800000 }),
+      'hermes install.ps1',
+    );
+  }
+  const bash = which('bash') || '/bin/bash';
+  return withProxyRetry(
+    (env) => run(bash, ['-c', `curl -fsSL ${HERMES_INSTALL_URL} | bash -s -- --non-interactive`], {
+      env: { ...env, HERMES_HOME },
+      timeoutMs: 1800000,
+    }),
+    'hermes install.sh',
+  );
+}
+
+/** 自带 update：非交互升级源码检出、依赖与启动器。 */
+async function hermesSelfUpdate() {
+  return withProxyRetry(
+    (env) => run('hermes', ['update', '--yes'], {
+      env: { ...env, HERMES_HOME },
+      timeoutMs: 1800000,
+    }),
+    'hermes update',
+  );
+}
+
+async function ensureHermes() {
+  const existing = which('hermes');
+  const before = existing ? hermesVersion() : null;
+
+  if (!existing) {
+    log(`==> hermes 未安装，运行官方安装器（HERMES_HOME=${HERMES_HOME}）`);
+  } else {
+    log(`==> hermes 现有命令: ${existing}（当前版本 ${before || '未知'}）`);
+  }
+
+  if (opts.dryRun) {
+    if (existing) {
+      log(`[dry-run] 将执行: HERMES_HOME=${HERMES_HOME} hermes update --yes`);
+    } else {
+      log(`[dry-run] 将执行: HERMES_HOME=${HERMES_HOME} curl -fsSL ${HERMES_INSTALL_URL} | bash -s -- --non-interactive`);
+    }
+    return;
+  }
+
+  // 已有安装：优先自带 update；不支持或失败则回退官方安装器修复。
+  if (existing) {
+    const probe = await run('hermes', ['update', '--help'], {
+      env: { ...baseEnv(), HERMES_HOME }, timeoutMs: 30000, capture: true,
+    });
+    if (probe.code === 0) {
+      const upd = await hermesSelfUpdate();
+      if (upd.code !== 0) {
+        log('!! hermes update 失败，改用官方安装器修复/更新');
+        const inst = await hermesRunInstaller();
+        if (inst.code !== 0) {
+          failures += 1;
+          log('!! hermes 官方安装器失败');
+          return;
+        }
+      }
+    } else {
+      log('==> 当前 hermes 不支持 update 子命令，运行官方安装器更新');
+      const inst = await hermesRunInstaller();
+      if (inst.code !== 0) {
+        failures += 1;
+        log('!! hermes 官方安装器失败');
+        return;
+      }
+    }
+  } else {
+    const inst = await hermesRunInstaller();
+    if (inst.code !== 0) {
+      failures += 1;
+      log('!! hermes 官方安装器失败');
+      return;
+    }
+  }
+
+  // 官方安装器把启动器发布到 ~/.local/bin；确保本脚本命中那一份
+  ensureLocalBinOnPath();
+
+  if (!which('hermes')) {
+    failures += 1;
+    log('!! hermes 安装/更新后不在 PATH 上');
+    return;
+  }
+
+  // 旧位置不是 ~/.local/bin 的启动器：改指向 ~/.local/bin/hermes（可写才接管）。
+  // Windows 的启动器由 Hermes 自己发布在 HERMES_HOME\bin，不按 npm 的 ~/.local 规则处理。
+  if (!IS_WIN) {
+    const hermesNewBin = localBinFor('hermes');
+    if (existing && isExecutableFile(hermesNewBin) &&
+        realpathSafe(existing) !== realpathSafe(hermesNewBin)) {
+      await takeoverCommand('hermes', existing, hermesNewBin);
+    }
+  }
+
+  const after = hermesVersion();
+  log(`==> hermes 版本: ${before || '(未安装)'} -> ${after || '(未知)'}` +
+      `（命令 ${which('hermes') || '未找到'}）`);
+  if (!IS_WIN) verifyToolInLocal('hermes', existing);
+}
+
+// ---------------------------------------------------------------------------
 // lark-cli（固定在 multica 之前；缺失即装 + 当前用户 ~/.local 内更新）
 // ---------------------------------------------------------------------------
 //
@@ -2193,7 +2521,7 @@ async function main() {
   }
 
   log('========== agent-weekly-update 开始 ==========');
-  log(`==> 参数: ${opts.dryRun ? 'dry-run ' : ''}${opts.forceRebuild ? 'force-rebuild ' : ''}（解析 agent 选择）`);
+  log(`==> 参数: ${opts.dryRun ? 'dry-run ' : ''}${opts.forceRebuild ? 'force-rebuild ' : ''}${opts.existsOnly ? 'exists ' : ''}（解析 agent 选择）`);
 
   // agent 选择必须在任何安装动作之前定下来：默认只有 dsh
   if (!resolveSelection()) {
@@ -2214,6 +2542,8 @@ async function main() {
   if (selectedTool('dsh')) await ensureDsh();
 
   if (selectedStage('runtime')) await ensureRuntime();
+  if (selectedStage('openclaw')) await ensureOpenclaw();
+  if (selectedStage('hermes')) await ensureHermes();
   if (selectedStage('lark')) await ensureLark();
   if (selectedStage('multica')) await ensureMultica();
 
@@ -2250,8 +2580,10 @@ export {
   diagnose,
   dirHasEntries,
   ensureDsh,
+  ensureHermes,
   ensureMultica,
   ensureNpmTool,
+  ensureOpenclaw,
   ensurePnpm,
   ensureRuntime,
   ensureRuntimeBuildAllowlist,
@@ -2269,7 +2601,9 @@ export {
   restartMulticaDaemon,
   resolveSelection,
   ensureLark,
+  hermesVersion,
   larkCliVersion,
+  openclawVersion,
   pluginDshRange,
   run,
   runtimeState,
