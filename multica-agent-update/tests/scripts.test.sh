@@ -534,16 +534,103 @@ PY
     else
         bad "$label: lark-cli 阶段顺序不在 multica 之前"
     fi
-    # 默认选择（不带参数）与 --all 都应包含 lark 阶段
+    # 默认选择（不带参数）只包含 runtime，不包含 lark（2026-12-24 起）
     if [ "$label" = bash ]; then
-        grep -qE 'SELECTED_STAGES="runtime lark"' "$f" && ok "$label: 默认包含 lark 阶段" || bad "$label: 默认未包含 lark 阶段"
+        grep -qE 'SELECTED_STAGES="runtime"' "$f" && ok "$label: 默认不包含 lark 阶段" || bad "$label: 默认阶段不是仅 runtime"
     else
-        grep -qE "new Set\(\['runtime', 'lark'\]\)" "$f" && ok "$label: 默认包含 lark 阶段" || bad "$label: 默认未包含 lark 阶段"
+        grep -qE "new Set\(\['runtime'\]\)" "$f" && ok "$label: 默认不包含 lark 阶段" || bad "$label: 默认阶段不是仅 runtime"
     fi
+    # --all 仍应包含 lark 阶段
     if [ "$label" = bash ]; then
         grep -qE 'stages="\$stages runtime lark multica"' "$f" && ok "$label: --all 包含 lark 阶段" || bad "$label: --all 未包含 lark 阶段"
     else
         grep -qE "stages.add\('lark'\)" "$f" && ok "$label: --all 包含 lark 阶段" || bad "$label: --all 未包含 lark 阶段"
+    fi
+done
+
+echo "== openclaw / hermes 阶段：位于 lark-cli 之前 =="
+for pair in "agent-weekly-update.sh:bash" "agent-weekly-update.mjs:mjs"; do
+    f="${pair%%:*}"
+    label="${pair##*:}"
+    if grep -qE 'ensure_openclaw\(\)|async function ensureOpenclaw\(' "$f" 2>/dev/null; then
+        ok "$label: 有 openclaw 更新函数"
+    else
+        bad "$label: 缺少 openclaw 更新函数"
+    fi
+    if grep -qE 'ensure_hermes\(\)|async function ensureHermes\(' "$f" 2>/dev/null; then
+        ok "$label: 有 hermes 更新函数"
+    else
+        bad "$label: 缺少 hermes 更新函数"
+    fi
+    # openclaw：npm 安装必须放行 postinstall
+    if grep -qE 'allow-scripts.*OPENCLAW_NPM_PACKAGE|allow-scripts=\$OPENCLAW_NPM_PACKAGE' "$f" 2>/dev/null; then
+        ok "$label: 放行 openclaw 的 postinstall"
+    else
+        bad "$label: 安装 openclaw 时未放行 postinstall"
+    fi
+    # openclaw：优先自带 update
+    if grep -qE "openclaw.*update.*--json|'openclaw', \['update', '--yes', '--json'\]" "$f" 2>/dev/null; then
+        ok "$label: 调用 openclaw update"
+    else
+        bad "$label: 未调用 openclaw update"
+    fi
+    # hermes：自带 update + 官方安装器回退
+    if grep -qE "hermes update --yes|'hermes', \['update', '--yes'\]" "$f" 2>/dev/null; then
+        ok "$label: 调用 hermes update"
+    else
+        bad "$label: 未调用 hermes update"
+    fi
+    if grep -qE 'HERMES_INSTALL_URL|--non-interactive' "$f" 2>/dev/null; then
+        ok "$label: 有 hermes 官方安装器（非交互）"
+    else
+        bad "$label: 缺少 hermes 官方安装器"
+    fi
+    # 阶段顺序：openclaw / hermes 必须在 lark 之前被调用
+    if python3 - "$f" <<'PY'
+import sys
+src = open(sys.argv[1], encoding='utf-8').read()
+marker = "function main(" if "function main(" in src else "main() {"
+body = src[src.find(marker):] if marker in src else src
+oc_pos = body.find("selectedStage('openclaw')") if "selectedStage('openclaw')" in body else body.find("stage_selected openclaw")
+hm_pos = body.find("selectedStage('hermes')") if "selectedStage('hermes')" in body else body.find("stage_selected hermes")
+lark_pos = body.find("selectedStage('lark')") if "selectedStage('lark')" in body else body.find("stage_selected lark")
+sys.exit(0 if (0 <= oc_pos < lark_pos and 0 <= hm_pos < lark_pos) else 1)
+PY
+    then
+        ok "$label: openclaw / hermes 阶段在 lark-cli 之前"
+    else
+        bad "$label: openclaw / hermes 阶段顺序不在 lark-cli 之前"
+    fi
+    # openclaw / hermes 已纳入 ALL_AGENTS（--all / --agents 均可选择），但不在默认选择里
+    if grep -qE 'ALL_AGENTS="reasonix codex claude dsh openclaw hermes"|ALL_AGENTS = \[.reasonix., .codex., .claude., .dsh., .openclaw., .hermes.\]' "$f" 2>/dev/null; then
+        ok "$label: openclaw / hermes 已纳入 --all 的 agent 列表"
+    else
+        bad "$label: openclaw / hermes 未纳入 --all 的 agent 列表"
+    fi
+done
+
+echo "== 2026-12-24：默认只更新 dsh + runtime；--exists 只更新已安装的 agent =="
+for pair in "agent-weekly-update.sh:bash" "agent-weekly-update.mjs:mjs"; do
+    f="${pair%%:*}"
+    label="${pair##*:}"
+    # 默认（无参数）选择：dsh + runtime，不包含 lark/openclaw/hermes/multica
+    if [ "$label" = bash ]; then
+        grep -qE 'SELECTED_STAGES="runtime"' "$f" && ok "$label: 默认只含 dsh + runtime" || bad "$label: 默认不是仅 dsh + runtime"
+    else
+        grep -qE "new Set\(\['runtime'\]\)" "$f" && ok "$label: 默认只含 dsh + runtime" || bad "$label: 默认不是仅 dsh + runtime"
+    fi
+    # --all 包含全部 agent + runtime + lark + multica
+    if [ "$label" = bash ]; then
+        grep -qE 'ALL_AGENTS="reasonix codex claude dsh openclaw hermes"' "$f" && ok "$label: --all 覆盖全部 agent" || bad "$label: --all 未覆盖全部 agent"
+        grep -qE 'stages="\$stages runtime lark multica"' "$f" && ok "$label: --all 带 runtime/lark/multica" || bad "$label: --all 缺 runtime/lark/multica"
+    else
+        grep -qE "ALL_AGENTS = \['reasonix', 'codex', 'claude', 'dsh', 'openclaw', 'hermes'\]" "$f" && ok "$label: --all 覆盖全部 agent" || bad "$label: --all 未覆盖全部 agent"
+    fi
+    # --exists 支持
+    if grep -qE "EXISTS_ONLY|--exists" "$f" 2>/dev/null; then
+        ok "$label: 支持 --exists"
+    else
+        bad "$label: 缺少 --exists"
     fi
 done
 
