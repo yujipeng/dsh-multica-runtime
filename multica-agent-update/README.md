@@ -241,7 +241,7 @@ tools/embed-resolver.mjs        把解析器内嵌进两个脚本
 bak/linux-retired/              已退役的 Linux 专用脚本（仅存档，不参与构建/测试）
 tests/resolver.test.sh          解析器契约测试
 tests/scripts.test.sh           双入口静态检查；在临时副本中验证内嵌代码
-tests/{migration,operations,runtime,timeout}.test.mjs  隔离行为测试
+tests/{migration,operations,runtime,timeout,optimization}.test.mjs  隔离行为测试
 tests/run-all.sh                一键跑全部
 ```
 
@@ -399,6 +399,26 @@ daemon 继承 `http_proxy`（2026-09-23 教训）。启动或重启后有限次�
 - 真机 npm 实测：`@openai/codex@latest` 0.177.4、`@anthropic-ai/claude-code@latest`
   2.1.346 可安装并输出版本；claude 不带 `--allow-scripts` 时报
   `claude native binary not installed`。
+
+## 本轮优化（2026-12-25）
+
+六个可靠性改进，两个入口（`.sh` / `.mjs`）保持一致：
+
+1. **已是最新就不装**：`ensure_npm_tool` / `ensure_dsh` 先读本机 `--version`，
+   用解析器与 registry 的 `latest` 比对；相同就跳过安装（避免无谓的网络与重装）。
+2. **update 优先、失败回退 npm**：这是既有策略（openclaw / hermes / lark-cli /
+   multica 自带 update），本轮不改动。
+3. **安装前/失败后清理 npm staging**：`cleanup_npm_staging`（mjs 同名）删除
+   `$prefix/lib/node_modules/<scope>/.<name>-<8位hash>` 残留目录和断链，只在
+   安装前与安装失败后执行，根除 ENOTEMPTY 死循环。
+4. **区分 124 与 137**：`run()`（bash `run_cmd`）超时返回 **124**，进程被
+   SIGKILL 杀掉返回 **137** 并提示 `dmesg` /「疑似 OOM」，不再把 137 误报成
+   「超时(600s)」。`withProxyRetry` 对 124 与 137 均不换代理重试。
+5. **`ensure_dsh` 版本预检**：当前 dsh 已与 `latest`（或 `DSH_VERSION`）一致时
+   直接跳过重装，避免把刚装好的 dsh 再拆一次。
+6. **升级前可用内存预检**：可用内存低于 `MEM_MIN_MB`（默认 512MB）警告，
+   低于 `MEM_SKIP_MB`（默认 128MB）跳过本轮；阈值可用 `AWU_MEM_MIN_MB` /
+   `AWU_MEM_SKIP_MB` 覆盖。macOS 用 `vm_stat`、Linux 用 `/proc/meminfo`。
 
 ## 仍需人工决定的点
 

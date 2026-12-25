@@ -428,6 +428,19 @@ function cmdSat(version, range) {
   process.stdout.write(ok ? 'yes' : 'no')
 }
 
+// 比较两个版本号，输出 -1/0/1（与 compareVersions 一致）。
+function cmdCmp(a, b) {
+  let out = 0
+  try {
+    out = compareVersions(a, b)
+  } catch {
+    process.stderr.write(`resolver: invalid version: ${a} / ${b}\n`)
+    process.exitCode = 3
+    return
+  }
+  process.stdout.write(String(out < 0 ? -1 : out > 0 ? 1 : 0))
+}
+
 module.exports = {
   satisfies,
   compareVersions,
@@ -449,6 +462,7 @@ if (require.main === module) {
     else if (cmd === 'pick') cmdPick(rest[0], rest[1], rest[2], rest[3] || '', rest[4] || '', rest[5] || '', rest[6] || '')
     else if (cmd === 'packument') code = cmdFromPackument(rest[0], rest[1], rest[2])
     else if (cmd === 'sat') cmdSat(rest[0], rest[1] || '')
+    else if (cmd === 'cmp') cmdCmp(rest[0], rest[1] || '')
     else {
       process.stderr.write(`unknown command: ${cmd}\n`)
       code = 2
@@ -510,6 +524,11 @@ AGENTS_GIVEN=0     # 用户是否显式指定过 --agents/--only/--all
 EXISTS_ONLY=0      # --exists：只更新本机已安装的 agent
 SHOW_HELP=0
 PARSE_ERROR=0      # 参数解析出错时置 1，main 直接失败退出
+
+# 内存预检阈值（MB）。可用内存低于 MEM_MIN_MB 时警告，低于 MEM_SKIP_MB 时直接跳过
+# 本轮升级，避免升级过程被 OOM killer 杀掉。可用环境变量覆盖（测试用）。
+MEM_MIN_MB="${AWU_MEM_MIN_MB:-512}"
+MEM_SKIP_MB="${AWU_MEM_SKIP_MB:-128}"
 
 failures=0
 log_writes=0
@@ -935,9 +954,15 @@ run_cmd() {
     fi
     tee -a "$LOG_FILE" <"$out"
     rm -f "$out"
-    if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
-        log "!! 命令超时或被强制终止(${secs}s): $*"
+    if [ "$rc" -eq 124 ]; then
+        log "!! 命令超时(${secs}s): $*"
         return 124
+    fi
+    if [ "$rc" -eq 137 ]; then
+        # 137 = SIGKILL（128+9），最可能是内核 OOM killer 杀掉进程；超时路径已被
+        # 上面的 124 单独处理，走到这里说明不是脚本主动超时。
+        log "!! 命令被 SIGKILL 杀掉（疑似 OOM），请检查系统日志：dmesg | grep -i 'out of memory' 或 grep -i kprocess $*"
+        return 137
     fi
     return "$rc"
 }
@@ -984,8 +1009,10 @@ retry_net() {
     run_cmd "$secs" "$@" || rc=$?
     [ "$rc" -eq 0 ] && return 0
 
-    # 超时后不重跑有副作用的命令：脱离进程组的第三方子进程可能仍在写入。
+    # 超时（124）后不重跑有副作用的命令：脱离进程组的第三方子进程可能仍在写入。
+    # SIGKILL（137，疑似 OOM）重试只会再触发一次 OOM，不换代理。
     [ "$rc" -ne 124 ] || return "$rc"
+    [ "$rc" -ne 137 ] || return "$rc"
     if [ "$net" -eq 0 ] && net_failure_since "${log_start:-0}"; then
         net=1
     fi
@@ -1025,6 +1052,90 @@ tool_version() {
     [ -n "$bin" ] || return 0
     out="$(capture_base "$bin" --version)" || return 0
     printf '%s\n' "$out" | head -n 1
+}
+
+# 从 --version 输出里抽出三段式 semver（含预发布后缀）
+semver_of() {
+    printf '%s\n' "$1" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?' | head -n 1
+}
+
+# 用内置解析器比较两个版本，输出 -1/0/1；读不到时退回逐段数值比较。
+cmp_versions() {
+    local a="$1" b="$2" rp out
+    [ -n "$a" ] && [ -n "$b" ] || return 2
+    rp="$(resolver_path 2>/dev/null)" || rp=""
+    if [ -n "$rp" ] && command -v node >/dev/null 2>&1; then
+        out="$(node "$rp" cmp "$a" "$b" 2>/dev/null)" || out=""
+        case "$out" in -1|0|1) printf '%s\n' "$out"; return 0 ;; esac
+    fi
+    # 退化比较：切掉预发布与 build，逐段数值比较。
+    local ai bi a1 a2 a3 b1 b2 b3
+    ai="$(printf '%s\n' "$a" | cut -d- -f1 | cut -d+ -f1)"
+    bi="$(printf '%s\n' "$b" | cut -d- -f1 | cut -d+ -f1)"
+    a1="$(printf '%s\n' "$ai" | cut -d. -f1)"; a2="$(printf '%s\n' "$ai" | cut -d. -f2)"; a3="$(printf '%s\n' "$ai" | cut -d. -f3)"
+    b1="$(printf '%s\n' "$bi" | cut -d. -f1)"; b2="$(printf '%s\n' "$bi" | cut -d. -f2)"; b3="$(printf '%s\n' "$bi" | cut -d. -f3)"
+    [ -n "$a1" ] && [ -n "$b1" ] || return 2
+    local i x y
+    for i in 1 2 3; do
+        eval "x=\$a$i"; eval "y=\$b$i"
+        x="${x:-0}"; y="${y:-0}"
+        if [ "$x" -lt "$y" ] 2>/dev/null; then printf '%s\n' -1; return 0; fi
+        if [ "$x" -gt "$y" ] 2>/dev/null; then printf '%s\n' 1; return 0; fi
+    done
+    printf '%s\n' 0
+}
+
+# 查询 npm dist-tag 指向的具体版本号（读不到输出空串）
+npm_latest_version() {
+    local pkg="$1" tag="${2:-latest}" npm out
+    npm="$(command -v npm 2>/dev/null)" || return 1
+    [ -n "$npm" ] || return 1
+    out="$(capture_base_for 60 "$npm" view "$pkg@$tag" version --registry="$NPM_REGISTRY" 2>/dev/null)" || return 1
+    semver_of "$out"
+}
+
+# 读取系统可用内存（MB）。读不到输出空串。
+available_memory_mb() {
+    case "$(uname -s)" in
+        Darwin)
+            command -v vm_stat >/dev/null 2>&1 || { printf '\n'; return 0; }
+            local out free inactive speculative pages
+            out="$(vm_stat 2>/dev/null)" || { printf '\n'; return 0; }
+            free="$(printf '%s\n' "$out" | awk '/^Pages free:/{print $3}' | tr -d '.')"
+            inactive="$(printf '%s\n' "$out" | awk '/^Pages inactive:/{print $3}' | tr -d '.')"
+            speculative="$(printf '%s\n' "$out" | awk '/^Pages speculative:/{print $3}' | tr -d '.')"
+            free="${free:-0}"; inactive="${inactive:-0}"; speculative="${speculative:-0}"
+            pages=$(( free + inactive + speculative ))
+            [ "$pages" -gt 0 ] 2>/dev/null || { printf '\n'; return 0; }
+            printf '%s\n' $(( pages * 4096 / 1024 / 1024 ))
+            ;;
+        Linux)
+            [ -r /proc/meminfo ] || { printf '\n'; return 0; }
+            local kb
+            kb="$(awk '/^MemAvailable:/{print $2}' /proc/meminfo 2>/dev/null)"
+            [ -n "$kb" ] || { printf '\n'; return 0; }
+            printf '%s\n' $(( kb / 1024 ))
+            ;;
+        *) printf '\n' ;;
+    esac
+}
+
+# 升级前可用内存预检。输出 0（继续）/1（警告后继续）/2（跳过）。
+memory_precheck() {
+    [ "$DRY_RUN" = 1 ] && { printf '0\n'; return 0; }
+    local avail
+    avail="$(available_memory_mb)"
+    [ -n "$avail" ] || { printf '0\n'; return 0; }
+    if [ "$avail" -lt "$MEM_SKIP_MB" ] 2>/dev/null; then
+        log "!! 可用内存仅 ${avail}MB（< ${MEM_SKIP_MB}MB），本轮升级跳过以避免 OOM"
+        printf '2\n'
+    elif [ "$avail" -lt "$MEM_MIN_MB" ] 2>/dev/null; then
+        log "!! 可用内存仅 ${avail}MB（< ${MEM_MIN_MB}MB），升级可能被 OOM 杀掉，继续但请留意"
+        printf '1\n'
+    else
+        log "==> 可用内存 ${avail}MB，满足预检阈值（>= ${MEM_MIN_MB}MB）"
+        printf '0\n'
+    fi
 }
 
 npm_global_prefix() {
@@ -1477,16 +1588,59 @@ verify_npm_target() {
     return 1
 }
 
+# 清理 npm 安装中途残留的 staging 目录/断链，消除 ENOTEMPTY 死循环。
+#
+# 根因：npm 全局安装时先在 `$prefix/lib/node_modules/<scope>/` 下建 `.name-<8位随机>`
+# 临时目录，装完再 rename 成正式目录。中途失败/被杀会留下这些 `.name-*`；下一次
+# `npm install` 复用同名目录时目录非空 → ENOTEMPTY，重试又产生新残留，形成死循环。
+# 断掉的 `.name-*` 符号链接也会让 npm 的 rename 失败。这里只清理本包名的 staging。
+cleanup_npm_staging() {
+    local prefix="$1" pkg="$2" scope="" name="" base="" entry="" full="" cleaned=0
+    [ -n "$prefix" ] && [ -n "$pkg" ] || return 0
+    [ "$DRY_RUN" = 1 ] && return 0
+
+    # 拆 scope：@scope/name -> scope=@scope, name=name；无 scope -> name=pkg
+    case "$pkg" in
+        @*/*) scope="${pkg%%/*}"; name="${pkg#*/}" ;;
+        *) scope=""; name="$pkg" ;;
+    esac
+    if [ -n "$scope" ]; then
+        base="$prefix/lib/node_modules/$scope"
+    else
+        base="$prefix/lib/node_modules"
+    fi
+    [ -d "$base" ] || return 0
+
+    for entry in "$base"/."$name"-*; do
+        [ -e "$entry" ] || [ -L "$entry" ] || continue
+        # 只删 .name-* 残留目录与断链；指向真实目标的符号链接（可能是用户手工链接）跳过。
+        if [ -L "$entry" ] && [ -e "$entry" ]; then
+            continue
+        fi
+        if rm -rf -- "$entry" 2>/dev/null; then
+            cleaned=$((cleaned + 1))
+            log "==> 清理 npm staging 残留: $entry"
+        fi
+    done
+}
+
 npm_install() {
     local pkg="$1" prefix="$2" secs="$3" allow="${4:-}"
+    local rc=0
+    cleanup_npm_staging "$prefix" "$pkg"
     if [ -n "$allow" ]; then
         retry_net "$secs" "npm install -g $pkg" \
             npm install -g "$pkg" --registry="$NPM_REGISTRY" --prefix="$prefix" \
-            --allow-scripts="$allow"
+            --allow-scripts="$allow" || rc=$?
     else
         retry_net "$secs" "npm install -g $pkg" \
-            npm install -g "$pkg" --registry="$NPM_REGISTRY" --prefix="$prefix"
+            npm install -g "$pkg" --registry="$NPM_REGISTRY" --prefix="$prefix" || rc=$?
     fi
+    if [ "$rc" -ne 0 ]; then
+        cleanup_npm_staging "$prefix" "$pkg"
+        return "$rc"
+    fi
+    return 0
 }
 
 ensure_npm_tool() {
@@ -1510,6 +1664,19 @@ ensure_npm_tool() {
     log "==> $name 安装方式=${mode}，prefix=$prefix"
     [ -n "$existing" ] && log "    现有命令: $existing -> $real"
     [ "$mode" = migrate ] && log "    需要迁移到 ${LOCAL_PREFIX}（旧位置：${old_prefix:-非 npm 安装}）"
+
+    # 已装且已是最新：跳过安装（需求 1）。仅对本机已装（非 fresh）且版本可读的情况。
+    if [ -n "$existing" ] && [ -n "$before" ] && [ "$DRY_RUN" != 1 ]; then
+        local before_ver latest_ver
+        before_ver="$(semver_of "$before")"
+        latest_ver="$(npm_latest_version "$pkg" latest)"
+        if [ -n "$before_ver" ] && [ -n "$latest_ver" ] && [ "$(cmp_versions "$before_ver" "$latest_ver")" = 0 ]; then
+            log "==> $name 已是最新（${before_ver}），跳过安装"
+            verify_tool_in_local "$name" "$existing"
+            warn_shadow_copies "$name"
+            return 0
+        fi
+    fi
 
     if ! install_npm_target "$name" "$pkg" "$mode" "$old_prefix" "$existing" \
         npm_install "$pkg" "$prefix" "$secs" "$allow"; then
@@ -1602,6 +1769,23 @@ ensure_dsh() {
         return 0
     fi
     [ -n "$target" ] || target="latest"
+
+    # 已装且已与目标版本一致：跳过重装（需求 5，避免把刚装好的 dsh 再拆一次）。
+    if [ -n "$before" ] && [ "$DRY_RUN" != 1 ]; then
+        local before_ver target_ver
+        before_ver="$(semver_of "$before")"
+        target_ver="$(semver_of "$target")"
+        if [ -z "$target_ver" ] && [ "$target" != "$DSH_VERSION" ]; then
+            # target 是 dist-tag（latest），用 registry 查询结果比对
+            target_ver="$(npm_latest_version "$DSH_NPM_PACKAGE" "$DSH_VERSION_TAG")"
+        fi
+        if [ -n "$before_ver" ] && [ -n "$target_ver" ] && [ "$(cmp_versions "$before_ver" "$target_ver")" = 0 ]; then
+            log "==> dsh 已是最新（${before_ver}），跳过重装"
+            verify_tool_in_local dsh "$existing"
+            warn_shadow_copies dsh
+            return 0
+        fi
+    fi
 
     if [ "$DRY_RUN" = 1 ]; then
         if [ "$mode" = migrate ] && [ -n "$old_prefix" ]; then
@@ -2431,7 +2615,8 @@ multica_cli_update() {
         # 从本轮新增的日志判断失败类型，给一句比「直连失败」准确的说明
         if [ "$(tail -n +$(( ${log_start:-0} + 1 )) "$LOG_FILE" 2>/dev/null | grep -ci 'permission denied')" -gt 0 ] 2>/dev/null; then
             log "!! multica update 无法写入自身目录（该二进制可能是 sudo 安装的），改走回退安装器"
-        elif [ "$proxy_ok" = 1 ]; then
+        elif [ "$rc" -ne 124 ] && [ "$rc" -ne 137 ] && [ "$proxy_ok" = 1 ]; then
+            # 超时（124）与 SIGKILL（137，疑似 OOM）都不换代理：重试只会再失败一次。
             log "!! multica update 失败，改用代理 $PROXY_HTTP 重试一次"
             rc=0
             run_cmd 900 --proxy multica update || rc=$?
@@ -2576,9 +2761,14 @@ restart_multica_daemon() {
     local status_out status_rc
     status_out="$(capture_base_for 5 multica daemon status 2>&1)"
     status_rc=$?
-    if [ "$status_rc" -eq 124 ] || [ "$status_rc" -eq 137 ]; then
+    if [ "$status_rc" -eq 124 ]; then
         failures=$((failures + 1))
         log "!! 无法确定 daemon 状态（探测超时），不执行启动或重启"
+        return 0
+    fi
+    if [ "$status_rc" -eq 137 ]; then
+        failures=$((failures + 1))
+        log "!! daemon status 探测被 SIGKILL 杀掉（疑似 OOM），不执行启动或重启；请检查 dmesg"
         return 0
     fi
 
@@ -2732,6 +2922,15 @@ main() (
 
     detect_proxy
     diagnose
+
+    # 更新前可用内存预检：过低时跳过本轮（返回 2），避免升级过程被 OOM 杀掉。
+    local mem_rc
+    mem_rc="$(memory_precheck)"
+    if [ "$mem_rc" = 2 ]; then
+        failures=$((failures + 1))
+        log "==> 本轮完成，可用内存不足，已跳过全部更新"
+        return 1
+    fi
 
     # corepack 托管的 pnpm 默认去 registry.npmjs.org 静默下载、且无日志无超时
     # （2026-12-24 实测在 pnpm store path 处卡了 6 分 34 秒）。这里统一改指向镜像，

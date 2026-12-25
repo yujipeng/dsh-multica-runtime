@@ -423,6 +423,19 @@ const AWU_RESOLVER_SOURCE = [
   "  process.stdout.write(ok ? 'yes' : 'no')",
   "}",
   "",
+  "// 比较两个版本号，输出 -1/0/1（与 compareVersions 一致）。",
+  "function cmdCmp(a, b) {",
+  "  let out = 0",
+  "  try {",
+  "    out = compareVersions(a, b)",
+  "  } catch {",
+  "    process.stderr.write(`resolver: invalid version: ${a} / ${b}\\n`)",
+  "    process.exitCode = 3",
+  "    return",
+  "  }",
+  "  process.stdout.write(String(out < 0 ? -1 : out > 0 ? 1 : 0))",
+  "}",
+  "",
   "module.exports = {",
   "  satisfies,",
   "  compareVersions,",
@@ -444,6 +457,7 @@ const AWU_RESOLVER_SOURCE = [
   "    else if (cmd === 'pick') cmdPick(rest[0], rest[1], rest[2], rest[3] || '', rest[4] || '', rest[5] || '', rest[6] || '')",
   "    else if (cmd === 'packument') code = cmdFromPackument(rest[0], rest[1], rest[2])",
   "    else if (cmd === 'sat') cmdSat(rest[0], rest[1] || '')",
+  "    else if (cmd === 'cmp') cmdCmp(rest[0], rest[1] || '')",
   "    else {",
   "      process.stderr.write(`unknown command: ${cmd}\\n`)",
   "      code = 2",
@@ -520,6 +534,11 @@ const DSH_VERSION = process.env.DSH_VERSION || '';
 const DSH_VERSION_TAG = process.env.DSH_VERSION_TAG || 'latest';
 const DSH_ALLOW_SCRIPTS = process.env.DSH_ALLOW_SCRIPTS ||
   '@deepseek-ai/dsh-subprocess-local,koffi,node-pty,protobufjs';
+
+// 内存预检阈值（MB）。可用内存低于 MEM_MIN_MB 时警告，低于 MEM_SKIP_MB 时直接跳过
+// 本轮升级，避免升级过程被 OOM killer 杀掉。可用环境变量覆盖（测试用）。
+const MEM_MIN_MB = Number(process.env.AWU_MEM_MIN_MB || 512);
+const MEM_SKIP_MB = Number(process.env.AWU_MEM_SKIP_MB || 128);
 
 const PROXY_KEYS = [
   'https_proxy', 'http_proxy', 'all_proxy',
@@ -757,7 +776,7 @@ function killTree(child, hard = false) {
 
 /**
  * 异步执行命令。
- * @returns {Promise<{code:number, stdout:string, stderr:string, timedOut?:boolean, skipped?:boolean}>}
+ * @returns {Promise<{code:number, stdout:string, stderr:string, timedOut?:boolean, signal?:string|null, skipped?:boolean}>}
  */
 function run(cmd, args = [], options = {}) {
   const {
@@ -779,6 +798,7 @@ function run(cmd, args = [], options = {}) {
     let stdout = '';
     let stderr = '';
     let timedOut = false;
+    let signal = null;
     let settled = false;
 
     const [realCmd, realArgs] = spawnArgsFor(cmd, args);
@@ -834,13 +854,38 @@ function run(cmd, args = [], options = {}) {
       settled = true;
       if (timer) clearTimeout(timer);
       if (err && !stderr) stderr = err.message;
-      if (timedOut) log(`!! 命令超时(${timeoutMs}ms): ${printable}`);
+      if (timedOut) {
+        // 124 = 超时（脚本/watchdog 主动 SIGTERM 后宽限 SIGKILL）
+        log(`!! 命令超时(${timeoutMs}ms): ${printable}`);
+        resolve({ code: 124, stdout, stderr, timedOut, signal: null });
+        return;
+      }
+      if (signal === 'SIGKILL') {
+        // 137 = 被 SIGKILL 杀掉，最可能是内核 OOM killer（被 timeout 主动
+        // SIGKILL 时 timedOut 已为真，不会走到这里）。
+        log(`!! 命令被 SIGKILL 杀掉（疑似 OOM，请检查系统日志，如 \`dmesg | grep -i kprocess\`）: ${printable}`);
+        if (!/OOM|out of memory|killed/i.test(stderr)) {
+          log('   如果这是本轮更新主动超时所致，忽略本条；否则大概率是内存不足，见上条 dmesg 提示');
+        }
+      }
       // 超时视为失败：部分 CLI 捕获 SIGTERM 后会以 0 退出，不能只看 close code
-      resolve({ code: timedOut ? -1 : code, stdout, stderr, timedOut });
+      resolve({ code, stdout, stderr, timedOut, signal });
     };
 
     child.on('error', (err) => { if (!timedOut) finish(-1, err); });
-    child.on('close', (code) => { if (!timedOut) finish(code === null ? -1 : code); });
+    child.on('close', (code, sig) => {
+      signal = sig || null;
+      if (!timedOut) {
+        // 保留信号退出码（128+n）：SIGKILL=137 与超时 124 必须可区分。
+        if (code !== null) {
+          finish(code);
+        } else if (signal === 'SIGKILL') {
+          finish(137);
+        } else {
+          finish(-1);
+        }
+      }
+    });
   });
 }
 
@@ -909,8 +954,9 @@ function isNetworkFailure(result) {
 async function withProxyRetry(fn, label) {
   const first = await fn(baseEnv());
   if (first.code === 0) return first;
-  // 超时后不重跑有副作用的命令：脱离进程组的第三方子进程可能仍在写入。
-  if (first.timedOut) return first;
+  // 超时（124）后不重跑有副作用的命令：脱离进程组的第三方子进程可能仍在写入。
+  // SIGKILL（137，疑似 OOM）重试同样只会再触发一次 OOM，不换代理。
+  if (first.timedOut || first.code === 124 || first.code === 137) return first;
 
   if (!isNetworkFailure(first)) {
     log(`!! ${label} 失败(退出码 ${first.code})，输出中没有网络错误特征` +
@@ -939,6 +985,85 @@ function versionOf(name) {
   const r = syncRun(bin, ['--version'], 20000);
   const out = firstLine(r.stdout) || firstLine(r.stderr);
   return out || null;
+}
+
+/** 从 --version 输出里抽出三段式 semver（含预发布后缀）。 */
+function semverOf(text) {
+  const m = String(text || '').match(/\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?/);
+  return m ? m[0] : null;
+}
+
+/**
+ * 用解析器比较两个版本。返回负数/0/正数（同 resolver.compareVersions 语义）。
+ * 解析器不可用时退回逐段数值比较（不比较预发布，保守判定「不相等」）。
+ */
+function compareVersionsSafe(a, b) {
+  if (!a || !b) return null;
+  const rp = resolverPath();
+  if (rp) {
+    const r = syncRun(process.execPath, [rp, 'cmp', a, b], 20000);
+    if (r.code === 0 && /^-?\d+$/.test(firstLine(r.stdout))) return Number(firstLine(r.stdout));
+  }
+  const pa = a.split(/[-+]/)[0].split('.').map(Number);
+  const pb = b.split(/[-+]/)[0].split('.').map(Number);
+  for (let i = 0; i < 3; i += 1) {
+    const x = pa[i] || 0;
+    const y = pb[i] || 0;
+    if (x !== y) return x < y ? -1 : 1;
+  }
+  return 0;
+}
+
+// ---------------------------------------------------------------------------
+// 内存预检
+// ---------------------------------------------------------------------------
+
+/** 读取系统可用内存（MB）。跨平台尽力而为，读不到返回 null。 */
+function availableMemoryMb() {
+  try {
+    if (IS_WIN) return null;
+    if (process.platform === 'darwin') {
+      // vm_stat 不在 PATH 上（如受限的测试环境）时无法读取，返回 null 而非 0。
+      if (!which('vm_stat')) return null;
+      // vm_stat 页大小 4096；用「空闲 + 非活跃 + 文件缓存」近似可回收内存。
+      const r = syncRun('vm_stat', [], 10000);
+      const out = r.stdout || '';
+      if (!out.trim() || r.code !== 0) return null;
+      const g = (name) => {
+        const m = new RegExp(`^${name}:\\s+(\\d+)\\.?`, 'm').exec(out);
+        return m ? Number(m[1]) : 0;
+      };
+      const pages = g('Pages free') + g('Pages inactive') + g('Pages speculative');
+      if (pages === 0) return null;
+      return Math.floor((pages * 4096) / (1024 * 1024));
+    }
+    // Linux：直接读 /proc/meminfo 的 MemAvailable（内核给出的可靠值）。
+    const text = fs.readFileSync('/proc/meminfo', 'utf8');
+    const m = /^MemAvailable:\s+(\d+)\s+kB/m.exec(text);
+    return m ? Math.floor(Number(m[1]) / 1024) : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 升级前内存预检。返回 0（可继续）/1（警告后继续）/2（跳过）。
+ * 可用内存读不到时不阻断（无法判断时不做多余假设）。
+ */
+function memoryPrecheck() {
+  if (opts.dryRun || IS_WIN) return 0;
+  const avail = availableMemoryMb();
+  if (avail === null) return 0;
+  if (avail < MEM_SKIP_MB) {
+    log(`!! 可用内存仅 ${avail}MB（< ${MEM_SKIP_MB}MB），本轮升级跳过以避免 OOM`);
+    return 2;
+  }
+  if (avail < MEM_MIN_MB) {
+    log(`!! 可用内存仅 ${avail}MB（< ${MEM_MIN_MB}MB），升级可能被 OOM 杀掉，继续但请留意`);
+    return 1;
+  }
+  log(`==> 可用内存 ${avail}MB，满足预检阈值（>= ${MEM_MIN_MB}MB）`);
+  return 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -1198,6 +1323,59 @@ async function diagnose() {
 
 function npmGlobalNodeModules(prefix) {
   return IS_WIN ? path.join(prefix, 'node_modules') : path.join(prefix, 'lib', 'node_modules');
+}
+
+/**
+ * 清理 npm 安装中途残留的「staging」目录与断链，消除 ENOTEMPTY 死循环。
+ *
+ * 根因：npm 全局安装时会先在 `$prefix/lib/node_modules/<scope>/` 下建一个
+ * `.name-<8位随机>` 临时目录，装完再 rename 成正式目录。若中途失败/被杀，
+ * 会留下这些 `.name-*` 目录；下一次 `npm install` 试图复用同名目录时目录非空
+ * → ENOTEMPTY，重试又产生新的残留，形成死循环。断掉的 `.name-*` 符号链接
+ * 也会让 npm 的 rename 失败。这里把这些残留清掉，只处理本包名的 staging。
+ */
+function cleanupNpmStaging(prefix, pkg) {
+  if (!prefix || !pkg || opts.dryRun) return 0;
+  const scopeMatch = /^(@[^/]+)\/(.+)$/.exec(pkg);
+  const scope = scopeMatch ? scopeMatch[1] : null;
+  const name = scopeMatch ? scopeMatch[2] : pkg;
+  // 无 scope：staging 目录直接在 node_modules 根下（`.name-*`）。
+  // 有 scope：在 `node_modules/<scope>/` 下（`.name-*`）。
+  const base = scope ? path.join(npmGlobalNodeModules(prefix), scope) : npmGlobalNodeModules(prefix);
+  const pattern = new RegExp(`^\\.${escapeRegExp(name)}-`);
+  let cleaned = 0;
+
+  let entries;
+  try {
+    entries = fs.readdirSync(base, { withFileTypes: true });
+  } catch {
+    return 0;
+  }
+  for (const ent of entries) {
+    if (!pattern.test(ent.name)) continue;
+    const full = path.join(base, ent.name);
+    // 断链（dangling symlink）与残留目录都算 staging 垃圾，直接删除。
+    // 只删 .name-* 这一种，绝不碰正式目录或其它包。
+    try {
+      const st = fs.lstatSync(full);
+      if (st.isDirectory() || st.isSymbolicLink()) {
+        if (st.isSymbolicLink() && fs.existsSync(full)) {
+          // 指向真实存在的符号链接不是断链，跳过（可能是用户手工链接）
+          continue;
+        }
+        fs.rmSync(full, { recursive: true, force: true });
+        cleaned += 1;
+        log(`==> 清理 npm staging 残留: ${full}`);
+      }
+    } catch {
+      // 无法判断/删除就跳过，绝不因此中断主流程
+    }
+  }
+  return cleaned;
+}
+
+function escapeRegExp(s) {
+  return String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
 function sameBinPath(a, b) {
@@ -1530,6 +1708,8 @@ async function installNpmTool(name, pkg, plan, install, { retryMissing = false }
   const backups = [];
   let validated = false;
   try {
+    // 安装前清理本包的历史 staging 残留（.name-* 目录/断链），避免 ENOTEMPTY。
+    cleanupNpmStaging(plan.prefix, pkg);
     for (const bin of IS_WIN ? [target, path.join(plan.prefix, name), path.join(plan.prefix, `${name}.ps1`)] : [target]) {
       stashConflictingBin(bin, pkg, plan.prefix, backups);
     }
@@ -1539,6 +1719,9 @@ async function installNpmTool(name, pkg, plan, install, { retryMissing = false }
       result = await install(plan.prefix);
     }
     if (result.code !== 0) {
+      // 失败后也清理一次 staging 残留：npm 可能在失败前已写入部分文件，
+      // 下次安装会撞 ENOTEMPTY。清理后再把错误抛出去。
+      cleanupNpmStaging(plan.prefix, pkg);
       throw new Error(`npm 安装退出码 ${result.code}`);
     }
 
@@ -1550,6 +1733,8 @@ async function installNpmTool(name, pkg, plan, install, { retryMissing = false }
     }
     validated = true;
   } catch (err) {
+    // 任何失败路径都再清一次 staging，杜绝下一次安装撞 ENOTEMPTY。
+    cleanupNpmStaging(plan.prefix, pkg);
     failures += 1;
     log(`!! ${name} 安装失败: ${err.message}`);
     return false;
@@ -1580,11 +1765,23 @@ async function ensureNpmTool(tool) {
 
   const plan = decideInstallPlan(tool.name, tool.pkg);
   const before = plan.existing ? versionOf(tool.name) : null;
+  const beforeVer = semverOf(before);
 
   log(`==> ${tool.name} 安装方式=${plan.mode}，prefix=${plan.prefix}`);
   if (plan.existing) log(`    现有命令: ${plan.existing} -> ${plan.real}`);
   if (plan.mode === 'migrate') {
     log(`    需要迁移到 ${LOCAL_PREFIX}（旧位置：${plan.oldPrefix || '非 npm 安装'}）`);
+  }
+
+  // 已装且已是最新：跳过安装（需求 1）。仅对本机已装（非 fresh）且版本可读的情况。
+  if (plan.existing && beforeVer && !opts.dryRun) {
+    const latest = npmLatestVersion(tool.pkg, 'latest');
+    if (latest && semverOf(latest) && compareVersionsSafe(beforeVer, semverOf(latest)) === 0) {
+      log(`==> ${tool.name} 已是最新（${beforeVer}），跳过安装`);
+      verifyToolInLocal(tool.name, plan.existing);
+      warnShadowCopies(tool.name);
+      return;
+    }
   }
 
   const install = (prefix) => withProxyRetry(
@@ -1607,6 +1804,15 @@ async function ensureNpmTool(tool) {
 
   verifyToolInLocal(tool.name, plan.existing);
   warnShadowCopies(tool.name);
+}
+
+/** 查询 npm dist-tag 指向的具体版本号（读不到返回 null）。 */
+function npmLatestVersion(pkg, tag = 'latest') {
+  const npm = which('npm');
+  if (!npm) return null;
+  const r = syncRun(npm, ['view', `${pkg}@${tag}`, 'version', `--registry=${NPM_REGISTRY}`], 60000);
+  if (r.code !== 0) return null;
+  return semverOf(firstLine(r.stdout));
 }
 
 // ---------------------------------------------------------------------------
@@ -1703,13 +1909,27 @@ async function ensureDsh() {
     target = DSH_VERSION;
     log(`==> dsh 版本由 DSH_VERSION 指定: ${target}`);
   } else {
-    const r = syncRun(which('npm') || 'npm', [
-      'view', `${DSH_PKG}@${DSH_VERSION_TAG}`, 'version', `--registry=${NPM_REGISTRY}`,
-    ], 60000);
-    const m = firstLine(r.stdout).match(/\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?/);
-    if (m) log(`==> dsh 目标版本（${DSH_VERSION_TAG}）: ${m[0]}`);
+    const latest = npmLatestVersion(DSH_PKG, DSH_VERSION_TAG);
+    if (latest) log(`==> dsh 目标版本（${DSH_VERSION_TAG}）: ${latest}`);
     else log(`==> dsh 目标标签: ${DSH_VERSION_TAG}（registry 查询失败，仍交给 npm install 解析）`);
     target = DSH_VERSION_TAG;
+  }
+
+  // 已装且已与目标版本一致：跳过重装（需求 5，避免把刚装好的 dsh 再拆一次）。
+  // 只对 npm 可查询到具体版本号（latest）时比较；DSH_VERSION 显式钉死也适用。
+  if (before && !opts.dryRun) {
+    const beforeVer = semverOf(before);
+    let targetVer = semverOf(target);
+    if (!targetVer && target !== DSH_VERSION) {
+      // target 是 dist-tag（latest），用 registry 查询结果比对
+      targetVer = npmLatestVersion(DSH_PKG, DSH_VERSION_TAG);
+    }
+    if (beforeVer && targetVer && compareVersionsSafe(beforeVer, targetVer) === 0) {
+      log(`==> dsh 已是最新（${beforeVer}），跳过重装`);
+      verifyToolInLocal('dsh', plan.existing);
+      warnShadowCopies('dsh');
+      return;
+    }
   }
 
   if (!(await installNpmTool('dsh', DSH_PKG, plan, (prefix) => dshInstall(target, prefix), { retryMissing: true })) || opts.dryRun) return;
@@ -2571,7 +2791,8 @@ async function multicaCliUpdate() {
     const text = `${result.stdout || ''}\n${result.stderr || ''}`;
     if (/permission denied/i.test(text)) {
       log('!! multica update 无法写入自身目录（该二进制可能是 sudo 安装的），改走回退安装器');
-    } else if (proxyAvailable) {
+    } else if (result.code !== 124 && result.code !== 137 && proxyAvailable) {
+      // 超时（124）与 SIGKILL（137，疑似 OOM）都不换代理：重试只会再失败一次。
       log(`!! multica update 失败，改用代理 ${PROXY_HTTP} 重试一次`);
       result = await run('multica', ['update'], { env: proxyEnv(), timeoutMs: 900000 });
     }
@@ -2742,9 +2963,14 @@ async function restartMulticaDaemon() {
     timeoutMs: 5000,
     capture: true,
   });
-  if (status.timedOut) {
+  if (status.timedOut || status.code === 124) {
     failures += 1;
     log('!! 无法确定 daemon 状态（探测超时），不执行启动或重启');
+    return;
+  }
+  if (status.code === 137 || status.signal === 'SIGKILL') {
+    failures += 1;
+    log('!! daemon status 探测被 SIGKILL 杀掉（疑似 OOM），不执行启动或重启；请检查 dmesg');
     return;
   }
 
@@ -2888,6 +3114,13 @@ async function applySelectedUpdates() {
   await detectProxy();
   await diagnose();
 
+  // 更新前可用内存预检：过低时跳过本轮（返回 2），避免升级过程被 OOM 杀掉。
+  if (memoryPrecheck() === 2) {
+    failures += 1;
+    log(`==> 本轮完成，可用内存不足，已跳过全部更新`);
+    return 1;
+  }
+
   for (const tool of NPM_TOOLS) {
     if (selectedTool(tool.name)) await ensureNpmTool(tool);
   }
@@ -2938,6 +3171,8 @@ export {
   NPM_TOOLS,
   NPM_REGISTRY,
   baseEnv,
+  cleanupNpmStaging,
+  compareVersionsSafe,
   decideInstallPlan,
   diagnose,
   dirHasEntries,
@@ -2955,7 +3190,9 @@ export {
   localBinFor,
   log,
   main,
+  memoryPrecheck,
   npmGlobalNodeModules,
+  npmLatestVersion,
   probePort,
   proxyEnv,
   realpathSafe,
@@ -2972,6 +3209,7 @@ export {
   satisfiesDsh,
   selectedStage,
   selectedTool,
+  semverOf,
   takeoverCommand,
   versionOf,
   which,

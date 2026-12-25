@@ -641,5 +641,27 @@ else
     bad "PROXY_SOCKS 默认值不一致"
 fi
 
+echo "== 版本预检 / staging 清理 / 124-vs-137 / 内存预检 =="
+for pair in "agent-weekly-update.sh:bash" "agent-weekly-update.mjs:mjs"; do
+    f="${pair%%:*}"
+    label="${pair##*:}"
+    # 需求 1/5：已是最新则跳过安装（含 ensure_dsh 的 dsh 比较）
+    check_has "$f" '已是最新' "$label: 已是最新则跳过安装"
+    # 需求 3：清理 .name-* staging 残留
+    if grep -qE 'cleanup_npm_staging|cleanupNpmStaging' "$f" 2>/dev/null; then
+        ok "$label: 有 staging 残留清理函数"
+    else
+        bad "$label: 缺少 staging 残留清理函数"
+    fi
+    # 需求 4：区分 124 与 137
+    check_has "$f" 'SIGKILL' "$label: 区分 124 超时与 137 SIGKILL"
+    # 需求 6：内存预检
+    if grep -qE 'memory_precheck|memoryPrecheck' "$f" 2>/dev/null; then
+        ok "$label: 有内存预检"
+    else
+        bad "$label: 缺少内存预检"
+    fi
+done
+
 printf '\n== 结果: %d 通过, %d 失败 ==\n' "$pass" "$fail"
 [ "$fail" -eq 0 ] || exit 1

@@ -115,5 +115,11 @@ else
     ok "跳过（本机无 npm semver 可对比）"
 fi
 
+echo "== cmp 版本比较（版本预检用） =="
+check_eq "1.2.3 == 1.2.3" "0" "$(node "$RP" cmp 1.2.3 1.2.3 2>/dev/null)"
+check_eq "0.3.0-rc.1 < 0.3.0-rc.2" "-1" "$(node "$RP" cmp 0.3.0-rc.1 0.3.0-rc.2 2>/dev/null)"
+check_eq "0.3.0 > 0.2.9" "1" "$(node "$RP" cmp 0.3.0 0.2.9 2>/dev/null)"
+check_eq "rc 版本与正式版比较（预发布更小）" "-1" "$(node "$RP" cmp 0.3.0-rc.4 0.3.0 2>/dev/null)"
+
 printf '\n== 结果: %d 通过, %d 失败 ==\n' "$pass" "$fail"
 [ "$fail" -eq 0 ] || exit 1

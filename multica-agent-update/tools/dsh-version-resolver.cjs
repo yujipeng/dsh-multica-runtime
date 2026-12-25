@@ -380,6 +380,19 @@ function cmdSat(version, range) {
   process.stdout.write(ok ? 'yes' : 'no')
 }
 
+// 比较两个版本号，输出 -1/0/1（与 compareVersions 一致）。
+function cmdCmp(a, b) {
+  let out = 0
+  try {
+    out = compareVersions(a, b)
+  } catch {
+    process.stderr.write(`resolver: invalid version: ${a} / ${b}\n`)
+    process.exitCode = 3
+    return
+  }
+  process.stdout.write(String(out < 0 ? -1 : out > 0 ? 1 : 0))
+}
+
 module.exports = {
   satisfies,
   compareVersions,
@@ -401,6 +414,7 @@ if (require.main === module) {
     else if (cmd === 'pick') cmdPick(rest[0], rest[1], rest[2], rest[3] || '', rest[4] || '', rest[5] || '', rest[6] || '')
     else if (cmd === 'packument') code = cmdFromPackument(rest[0], rest[1], rest[2])
     else if (cmd === 'sat') cmdSat(rest[0], rest[1] || '')
+    else if (cmd === 'cmp') cmdCmp(rest[0], rest[1] || '')
     else {
       process.stderr.write(`unknown command: ${cmd}\n`)
       code = 2
