@@ -1152,6 +1152,14 @@ npm_global_prefix() {
 diagnose() {
     log "==> 环境诊断"
     log "    平台: $(uname -s)/$(uname -m) | bash ${BASH_VERSION}"
+    local node_bin node_ver
+    node_bin="$(command -v node 2>/dev/null)" || node_bin=""
+    node_ver="$(node_version)"
+    if [ -n "$node_bin" ]; then
+        log "    node: ${node_bin}${node_ver:+ (v${node_ver})}"
+    else
+        log "    node: 未找到"
+    fi
     log "    npm: $(command -v npm 2>/dev/null || echo 未找到)"
     local npm
     npm="$(command -v npm 2>/dev/null)" || npm=""
@@ -1726,6 +1734,53 @@ dsh_install_version() {
         --allow-scripts="$DSH_ALLOW_SCRIPTS"
 }
 
+# 当前 node 是否满足某个 semver 范围。满足返回 0；否则把当前版本打到 stdout 并返回 1。
+node_satisfies_range() {
+    local range="$1" ver rp
+    [ -n "$range" ] || return 0
+    ver="$(node_version)"
+    [ -n "$ver" ] || return 0
+    rp="$(resolver_path 2>/dev/null)" || rp=""
+    [ -n "$rp" ] || return 0
+    if [ "$(node "$rp" sat "$ver" "$range" 2>/dev/null)" = "yes" ]; then
+        return 0
+    fi
+    printf '%s\n' "$ver"
+    return 1
+}
+
+# 安装后核对 dsh 的原生绑定平台包是否在。
+# node v18 装出来的 dsh 缺 node-addon-require-builtin-<platform>，直到
+# `--list-models` 才炸；这里提前把它暴露出来。
+dsh_native_binding_ok() {
+    local pkgdir="$1" plat=""
+    case "$(uname -s 2>/dev/null)" in
+        Linux)
+            # 架构映射；libc 不确定时（glibc/musl 都可能）接受任意一个
+            case "$(uname -m 2>/dev/null)" in
+                x86_64|amd64) plat="linux-x64" ;;
+                aarch64|arm64) plat="linux-arm64" ;;
+                *) return 0 ;;
+            esac
+            if [ -f "$pkgdir/node_modules/node-addon-require-builtin-${plat}-gnu/index.js" ] || \
+               [ -f "$pkgdir/node_modules/node-addon-require-builtin-${plat}-musl/index.js" ]; then
+                return 0
+            fi
+            return 1
+            ;;
+        Darwin)
+            case "$(uname -m 2>/dev/null)" in
+                x86_64) plat="darwin-x64" ;;
+                arm64) plat="darwin-arm64" ;;
+                *) return 0 ;;
+            esac
+            [ -f "$pkgdir/node_modules/node-addon-require-builtin-${plat}/index.js" ] || return 1
+            return 0
+            ;;
+        *) return 0 ;;
+    esac
+}
+
 # 解析要安装的版本：DSH_VERSION 指定优先，否则取 dist-tag（默认 latest）
 # 输出：版本号或 dist-tag 本身（如 latest）。npm install 自己会解析 tag。
 resolve_dsh_target() {
@@ -1781,6 +1836,9 @@ ensure_dsh() {
     [ -n "$target" ] || target="latest"
 
     # 已装且已与目标版本一致：跳过重装（需求 5，避免把刚装好的 dsh 再拆一次）。
+    # 但仅当安装本身是健康的（原生绑定在）才跳过——2026-12-29 实测：cron 用
+    # node v18 把 dsh 0.4 装坏后，交互 shell 版本号一致便一直跳过重装，坏安装
+    # 一直留着，直到 --list-models 才反复失败。
     # 仅对 local 模式；migrate 需要先装到 ~/.local，再处理旧的遮蔽副本。
     if [ -n "$before" ] && [ "$DRY_RUN" != 1 ] && [ "$mode" = local ]; then
         local before_ver target_ver
@@ -1791,10 +1849,14 @@ ensure_dsh() {
             target_ver="$(npm_latest_version "$DSH_NPM_PACKAGE" "$DSH_VERSION_TAG")"
         fi
         if [ -n "$before_ver" ] && [ -n "$target_ver" ] && [ "$(cmp_versions "$before_ver" "$target_ver")" = 0 ]; then
-            log "==> dsh 已是最新（${before_ver}），跳过重装"
-            verify_tool_in_local dsh "$existing"
-            warn_shadow_copies dsh
-            return 0
+            if ! dsh_native_binding_ok "$LOCAL_PREFIX/lib/node_modules/$DSH_NPM_PACKAGE"; then
+                log "==> dsh 已是 ${before_ver} 但缺少原生绑定，强制重装修复"
+            else
+                log "==> dsh 已是最新（${before_ver}），跳过重装"
+                verify_tool_in_local dsh "$existing"
+                warn_shadow_copies dsh
+                return 0
+            fi
         fi
     fi
 
@@ -1803,6 +1865,24 @@ ensure_dsh() {
             log "[dry-run] 将执行: npm uninstall -g $DSH_NPM_PACKAGE --prefix=$old_prefix"
         fi
         log "[dry-run] 将执行: npm install -g $DSH_NPM_PACKAGE@$target --prefix=$prefix --allow-scripts=$DSH_ALLOW_SCRIPTS"
+        return 0
+    fi
+
+    # 安装前预检：当前 node 至少要能装上 dsh 的原生绑定平台包。
+    # npm 对 engines 只 warn 不拦，在 node v18 + npm 9 下还会把装不上的
+    # optionalDependencies（dsh 0.4 的原生绑定，声明 node >=20）静默丢掉——
+    # 安装退出码 0，`dsh --version` 甚至退出码 0 但无输出（verify_npm_target
+    # 只看非空 stdout，这里会漏判），直到 `--list-models` 才崩在 host preparation。
+    # 所以 node < 20 直接拒绝安装，避免把坏安装写进 ~/.local。
+    #
+    # 注意不要用 dsh 自己的 engines.node（如 ^24.22.3）来拦：npm 只 warn，
+    # 实测 node 24.14.1 一直能正常跑 dsh 0.4，卡它只会让人装不上。
+    local dsh_node_cur=""
+    if ! dsh_node_cur="$(node_satisfies_range ">=20")"; then
+        failures=$((failures + 1))
+        log "!! node ${dsh_node_cur:-未知} 低于 >=20，无法安装 dsh 0.4 的原生绑定，跳过本轮 dsh 安装"
+        log "   npm 在这种 node 下会把 optionalDependencies（原生绑定）静默丢掉，"
+        log "   装出来的 dsh 直到 --list-models 才会崩。请用 node >= 20 运行本脚本（如 nvm use 24）。"
         return 0
     fi
 
@@ -1819,6 +1899,14 @@ ensure_dsh() {
 
     verify_tool_in_local dsh "$existing"
     warn_shadow_copies dsh
+
+    if ! dsh_native_binding_ok "$LOCAL_PREFIX/lib/node_modules/$DSH_NPM_PACKAGE"; then
+        failures=$((failures + 1))
+        log "!! dsh 安装缺少原生绑定（node-addon-require-builtin 平台包），--list-models 会崩"
+        log "   多半是 npm 用的 node 版本过低（npm 把 optionalDependencies 静默丢了）；"
+        log "   请用 node >= 20 重装 dsh：npm install -g $DSH_NPM_PACKAGE@latest --prefix=$prefix"
+        return 0
+    fi
 
     # 仅提示：dsh 装的是 latest，插件若还停留在旧 engines.dsh 由 runtime 段报错
     local pdir range=""

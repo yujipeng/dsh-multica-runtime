@@ -1876,6 +1876,32 @@ function pluginDshRange(dir) {
   return r.code === 0 ? firstLine(r.stdout) : '';
 }
 
+/** 当前 node 是否满足 semver 范围；不满足返回被拒绝的当前版本号，否则 null。 */
+function nodeRejectsRange(range) {
+  if (!range) return null;
+  const cur = String(process.versions.node);
+  const rp = resolverPath();
+  if (!rp) return null;
+  const r = syncRun(process.execPath, [rp, 'sat', cur, range], 20000);
+  return firstLine(r.stdout) === 'yes' ? null : cur;
+}
+
+/** dsh 的原生绑定（node-addon-require-builtin 平台包）是否在产品目录里。 */
+function dshNativeBindingOk(pkgDir) {
+  const has = (name) => fs.existsSync(path.join(pkgDir, 'node_modules', name, 'index.js'));
+  if (process.platform === 'linux') {
+    const arch = process.arch === 'x64' ? 'x64' : process.arch === 'arm64' ? 'arm64' : null;
+    if (!arch) return true; // 不认识的架构，不判定
+    return has(`node-addon-require-builtin-linux-${arch}-gnu`) ||
+      has(`node-addon-require-builtin-linux-${arch}-musl`);
+  }
+  if (process.platform === 'darwin') {
+    const arch = process.arch === 'x64' ? 'x64' : process.arch === 'arm64' ? 'arm64' : null;
+    return arch ? has(`node-addon-require-builtin-darwin-${arch}`) : true;
+  }
+  return true; // 其它平台暂不判定
+}
+
 /** 用与 DSH 相同的语义判断 version 是否落在 range 内 */
 function satisfiesDsh(version, range) {
   if (!version || !range) return true;
@@ -1920,6 +1946,9 @@ async function ensureDsh() {
   }
 
   // 已装且已与目标版本一致：跳过重装（需求 5，避免把刚装好的 dsh 再拆一次）。
+  // 但仅当安装本身是健康的（原生绑定在）才跳过——2026-12-29 实测：cron 用
+  // node v18 把 dsh 0.4 装坏后，交互 shell 版本号一致便一直跳过重装，坏安装
+  // 一直留着，直到 --list-models 才反复失败。
   // 只对 npm 可查询到具体版本号（latest）时比较；DSH_VERSION 显式钉死也适用。
   // 仅 local 模式：migrate 需要先装到 ~/.local，再处理旧的遮蔽副本。
   if (before && !opts.dryRun && plan.mode === 'local') {
@@ -1930,11 +1959,31 @@ async function ensureDsh() {
       targetVer = npmLatestVersion(DSH_PKG, DSH_VERSION_TAG);
     }
     if (beforeVer && targetVer && compareVersionsSafe(beforeVer, targetVer) === 0) {
-      log(`==> dsh 已是最新（${beforeVer}），跳过重装`);
-      verifyToolInLocal('dsh', plan.existing);
-      warnShadowCopies('dsh');
-      return;
+      const pkgDir = path.join(LOCAL_PREFIX, 'lib', 'node_modules', DSH_PKG);
+      if (!dshNativeBindingOk(pkgDir)) {
+        log(`==> dsh 已是 ${beforeVer} 但缺少原生绑定，强制重装修复`);
+      } else {
+        log(`==> dsh 已是最新（${beforeVer}），跳过重装`);
+        verifyToolInLocal('dsh', plan.existing);
+        warnShadowCopies('dsh');
+        return;
+      }
     }
+  }
+
+  // 安装前预检：当前 node 至少要能装上 dsh 的原生绑定平台包（声明 node >=20）。
+  // npm 对 engines 只 warn 不拦，在 node v18 + npm 9 下还会把装不上的
+  // optionalDependencies（dsh 0.4 的原生绑定）静默丢掉——安装退出码 0，
+  // 直到 `--list-models` 才崩在 host preparation。
+  // 注意不要用 dsh 自己的 engines.node（如 ^24.22.3）来拦：npm 只 warn，
+  // 实测 node 24.14.1 一直能正常跑 dsh 0.4，卡它只会让人装不上。
+  const badNode = nodeRejectsRange('>=20');
+  if (badNode) {
+    failures += 1;
+    log(`!! node ${badNode} 低于 >=20，无法安装 dsh 0.4 的原生绑定，跳过本轮 dsh 安装`);
+    log('   npm 在这种 node 下会把 optionalDependencies（原生绑定）静默丢掉，');
+    log('   装出来的 dsh 直到 --list-models 才会崩。请用 node >= 20 运行本脚本。');
+    return;
   }
 
   if (!(await installNpmTool('dsh', DSH_PKG, plan, (prefix) => dshInstall(target, prefix), { retryMissing: true })) || opts.dryRun) return;
@@ -1944,6 +1993,14 @@ async function ensureDsh() {
 
   verifyToolInLocal('dsh', plan.existing);
   warnShadowCopies('dsh');
+
+  if (!dshNativeBindingOk(path.join(LOCAL_PREFIX, 'lib', 'node_modules', DSH_PKG))) {
+    failures += 1;
+    log('!! dsh 安装缺少原生绑定（node-addon-require-builtin 平台包），--list-models 会崩');
+    log('   多半是 npm 用的 node 版本过低（npm 把 optionalDependencies 静默丢了）；');
+    log(`   请用 node >= 20 重装 dsh：npm install -g ${DSH_PKG}@latest --prefix=${plan.prefix}`);
+    return;
+  }
 
   // 仅提示：dsh 装的是 latest，插件若还停留在旧 engines.dsh 由 runtime 段报错
   const runtimeDir = resolveRuntimeDir();

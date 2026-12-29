@@ -452,6 +452,32 @@ daemon 继承 `http_proxy`（2026-09-23 教训）。启动或重启后有限次�
   该轮唯一失败是 `multica daemon start`：`mica.os-uat.tcredit.com` 当时的 TLS
   握手超时（本机网络问题，与 agent 更新无关）。
 
+### node 版本过低会把 dsh 0.4 装坏（2026-12-29）
+
+真机复现：cron（PATH 不含 nvm，`/usr/bin/npm` 9.2.0 + node v18.19.1）重装了
+dsh 0.4.0-rc.1。该版本要求 node `^24.22.3`，npm 在 node v18 下把 77 个
+`optionalDependencies` 当作「安装失败的可选依赖」删掉，其中包括平台原生绑定
+`node-addon-require-builtin-linux-x64-gnu`。于是装出一个缺失原生绑定的坏 dsh：
+
+- `npm install -g` 退出码 0，日志全是 `EBADENGINE` 警告；
+- `dsh --version` 在 node v18 下退出码 0 但**没有输出**（node 18 无
+  `import.meta.main`，`bin.js` 的入口分支不执行），`verify_npm_target` 只判
+  「stdout 非空」，于是安装被判失败；但坏安装已经写进 `~/.local`，没有回滚。
+- 交互 shell（node v24）里版本号一致 → 「已是最新，跳过重装」→ 坏安装一直留着；
+  `dsh --profile multica --list-models` 每次都在 host preparation 崩（缺原生绑定）。
+
+修复（`.sh` / `.mjs` 同步）：
+
+1. **安装前 node 预检**：node `>=20` 不满足直接跳过本轮 dsh 安装并说明原因——
+   这是原生绑定平台包声明的下限；低于它 npm 会把 optional 包静默丢掉。
+   刻意不用 dsh 自己的 `engines.node`（如 `^24.22.3`）来拦：npm 只 warn，实测
+   node 24.14.1 一直能正常跑 dsh 0.4。
+2. **安装后原生绑定校验**：`dsh_native_binding_ok` / `dshNativeBindingOk`
+   检查 `node-addon-require-builtin-<platform>` 平台包是否在；缺失就报失败。
+3. **「已是最新」也要健康才跳过**：版本一致但原生绑定缺失时强制重装修复，
+   不再让坏安装永久留存。
+4. 诊断里新增 `node` 一行（路径 + 版本），下次这类问题一眼可见。
+
 ## 仍需人工决定的点
 
 - 生产机需要满足目标 DSH 包的 `engines.node`；脚本按 npm `latest` 安装，不会自动降级到 0.2。

@@ -95,6 +95,41 @@ async function main() {
     assert.match(r.stdout, /SIGKILL/, 'missing SIGKILL wording');
     assert.doesNotMatch(r.stdout, /超时/, 'still reported as 超时');
   });
+  // --- node 版本预检：dsh 0.4 的原生绑定（2026-12-29） ---
+  await check('sh: dsh_native_binding_ok detects missing platform package', () => {
+    const script = `
+      source "$1"
+      dir="\${TMPDIR}/fake-dsh"
+      mkdir -p "$dir/node_modules"
+      dsh_native_binding_ok "$dir" && exit 11
+      mkdir -p "$dir/node_modules/node-addon-require-builtin-linux-x64-gnu"
+      touch "$dir/node_modules/node-addon-require-builtin-linux-x64-gnu/index.js"
+      dsh_native_binding_ok "$dir" || exit 12
+      exit 0
+    `;
+    const r = spawnSync('/bin/bash', ['-c', script, 'native', shellUpdater], {
+      env: { HOME: tmp, TMPDIR: tmp, PATH: '/usr/bin:/bin', LC_ALL: 'C' },
+      encoding: 'utf8', timeout: 10_000,
+    });
+    assert.ifError(r.error);
+    assert.equal(r.status, 0, `stderr: ${r.stderr}\nstdout: ${r.stdout}`);
+  });
+
+  await check('sh: node_satisfies_range rejects node v18 for ^24.22.3', () => {
+    const script = `
+      source "$1"
+      rp="$(resolver_path)" || exit 13
+      node "$rp" sat 18.19.1 '^24.22.3 || >=26.13.1' | grep -q '^no$' || exit 14
+      node "$rp" sat 24.22.3 '^24.22.3 || >=26.13.1' | grep -q '^yes$' || exit 15
+      exit 0
+    `;
+    const r = spawnSync('/bin/bash', ['-c', script, 'nodewarn', shellUpdater], {
+      env: { HOME: tmp, TMPDIR: tmp, PATH: '/usr/bin:/bin', LC_ALL: 'C' },
+      encoding: 'utf8', timeout: 10_000,
+    });
+    assert.ifError(r.error);
+    assert.equal(r.status, 0, `stderr: ${r.stderr}\nstdout: ${r.stdout}`);
+  });
 }
 
 main().finally(() => {
