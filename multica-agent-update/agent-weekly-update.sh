@@ -1048,7 +1048,10 @@ detect_proxy() {
 
 tool_version() {
     local name="$1" bin out
-    bin="$(command -v "$name" 2>/dev/null)" || return 0
+    case "$name" in
+        */*) bin="$name" ;;
+        *) bin="$(command -v "$name" 2>/dev/null)" || bin="" ;;
+    esac
     [ -n "$bin" ] || return 0
     out="$(capture_base "$bin" --version)" || return 0
     printf '%s\n' "$out" | head -n 1
@@ -1265,8 +1268,14 @@ npm_prefix_of_path() {
 }
 
 decide_install_plan() {
-    local name="$1" existing real prefix old_prefix
+    local name="$1" existing real prefix old_prefix user_hit
     existing="$(command -v "$name" 2>/dev/null)" || existing=""
+    # 脚本已把 $LOCAL_BIN 前置，command -v 总是命中 ~/.local 那份；但用户 shell
+    # 仍按进入脚本时的 ORIGINAL_PATH 查找。若两份并存且用户 PATH 先命中别处
+    # （如 /opt/homebrew/bin 排在 ~/.local/bin 之前），必须把那份当作「当前安装」
+    # 并按 migrate 处理，否则只更新 ~/.local 会被旧副本遮蔽、永远清不掉。
+    user_hit="$(user_path_hit "$name" 2>/dev/null || true)"
+    [ -n "$user_hit" ] && existing="$user_hit"
     if [ -z "$existing" ]; then
         PLAN_MODE=fresh
         PLAN_PREFIX="$LOCAL_PREFIX"
@@ -1659,14 +1668,15 @@ ensure_npm_tool() {
     local mode="$PLAN_MODE" prefix="$PLAN_PREFIX" existing="$PLAN_EXISTING" real="$PLAN_REAL"
     local old_prefix="$PLAN_OLD_PREFIX"
     local before=""
-    [ -n "$existing" ] && before="$(tool_version "$name")"
+    [ -n "$existing" ] && before="$(tool_version "$existing")"
 
     log "==> $name 安装方式=${mode}，prefix=$prefix"
     [ -n "$existing" ] && log "    现有命令: $existing -> $real"
     [ "$mode" = migrate ] && log "    需要迁移到 ${LOCAL_PREFIX}（旧位置：${old_prefix:-非 npm 安装}）"
 
-    # 已装且已是最新：跳过安装（需求 1）。仅对本机已装（非 fresh）且版本可读的情况。
-    if [ -n "$existing" ] && [ -n "$before" ] && [ "$DRY_RUN" != 1 ]; then
+    # 已装且已是最新：跳过安装（需求 1）。仅对已经装在 ~/.local 的 local 模式：
+    # migrate（用户 PATH 命中别处旧副本）必须安装到 ~/.local 后再清掉旧位置。
+    if [ -n "$existing" ] && [ -n "$before" ] && [ "$DRY_RUN" != 1 ] && [ "$mode" = local ]; then
         local before_ver latest_ver
         before_ver="$(semver_of "$before")"
         latest_ver="$(npm_latest_version "$pkg" latest)"
@@ -1703,8 +1713,8 @@ ensure_npm_tool() {
 # 保留 DSH_VERSION（钉死）与 DSH_VERSION_TAG（默认 latest）两个应急开关。
 
 dsh_current_version() {
-    command -v dsh >/dev/null 2>&1 || { printf '\n'; return 0; }
-    tool_version dsh | grep -oE '[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?' | head -n 1
+    local name="${1:-dsh}"
+    tool_version "$name" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?' | head -n 1
 }
 
 # 安装指定版本到目标 prefix
@@ -1754,7 +1764,7 @@ ensure_dsh() {
     local mode="$PLAN_MODE" prefix="$PLAN_PREFIX" existing="$PLAN_EXISTING" real="$PLAN_REAL"
     local old_prefix="$PLAN_OLD_PREFIX"
     local before
-    before="$(dsh_current_version)"
+    before="$(dsh_current_version "$existing")"
 
     log "==> dsh 安装方式=${mode}，prefix=$prefix"
     if [ -n "$existing" ]; then
@@ -1771,7 +1781,8 @@ ensure_dsh() {
     [ -n "$target" ] || target="latest"
 
     # 已装且已与目标版本一致：跳过重装（需求 5，避免把刚装好的 dsh 再拆一次）。
-    if [ -n "$before" ] && [ "$DRY_RUN" != 1 ]; then
+    # 仅对 local 模式；migrate 需要先装到 ~/.local，再处理旧的遮蔽副本。
+    if [ -n "$before" ] && [ "$DRY_RUN" != 1 ] && [ "$mode" = local ]; then
         local before_ver target_ver
         before_ver="$(semver_of "$before")"
         target_ver="$(semver_of "$target")"
@@ -2209,7 +2220,7 @@ ensure_runtime() {
 OPENCLAW_NPM_PACKAGE="${OPENCLAW_NPM_PACKAGE:-openclaw}"
 
 openclaw_version() {
-    tool_version openclaw | grep -oE '[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?' | head -n 1
+    tool_version "${1:-openclaw}" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?' | head -n 1
 }
 
 # npm 安装/重装 openclaw 到 prefix（放行 postinstall）
@@ -2245,7 +2256,7 @@ ensure_openclaw() {
     local mode="$PLAN_MODE" prefix="$PLAN_PREFIX" existing="$PLAN_EXISTING" real="$PLAN_REAL"
     local old_prefix="$PLAN_OLD_PREFIX"
     local before=""
-    [ -n "$existing" ] && before="$(openclaw_version)"
+    [ -n "$existing" ] && before="$(openclaw_version "$existing")"
 
     log "==> openclaw 安装方式=${mode}，prefix=$prefix"
     if [ -n "$existing" ]; then
@@ -2334,7 +2345,7 @@ HERMES_HOME="${HERMES_HOME:-$HOME_DIR/.hermes}"
 HERMES_INSTALL_URL="${HERMES_INSTALL_URL:-https://hermesagent.com/install.sh}"
 
 hermes_version() {
-    tool_version hermes | grep -oE '[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?' | head -n 1
+    tool_version "${1:-hermes}" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?' | head -n 1
 }
 
 # 官方安装器：缺失即装，也用于 update 失败后的回退/修复。
@@ -2358,8 +2369,9 @@ hermes_self_update() {
 ensure_hermes() {
     local secs=1800
     local existing before=""
-    existing="$(command -v hermes 2>/dev/null)" || existing=""
-    [ -n "$existing" ] && before="$(hermes_version)"
+    existing="$(user_path_hit hermes 2>/dev/null || true)"
+    [ -n "$existing" ] || existing="$(command -v hermes 2>/dev/null || true)"
+    [ -n "$existing" ] && before="$(hermes_version "$existing")"
 
     if [ -z "$existing" ]; then
         log "==> hermes 未安装，运行官方安装器（HERMES_HOME=${HERMES_HOME}）"
@@ -2449,7 +2461,7 @@ ensure_hermes() {
 LARK_CLI_NPM_PACKAGE="${LARK_CLI_NPM_PACKAGE:-@larksuite/cli}"
 
 lark_cli_version() {
-    tool_version lark-cli | grep -oE '[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?' | head -n 1
+    tool_version "${1:-lark-cli}" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?' | head -n 1
 }
 
 # npm 安装/重装 lark-cli 到 prefix（放行 postinstall 下载原生二进制）
@@ -2486,7 +2498,7 @@ ensure_lark() {
     local mode="$PLAN_MODE" prefix="$PLAN_PREFIX" existing="$PLAN_EXISTING" real="$PLAN_REAL"
     local old_prefix="$PLAN_OLD_PREFIX"
     local before=""
-    [ -n "$existing" ] && before="$(lark_cli_version)"
+    [ -n "$existing" ] && before="$(lark_cli_version "$existing")"
 
     log "==> lark-cli 安装方式=${mode}，prefix=$prefix"
     if [ -n "$existing" ]; then

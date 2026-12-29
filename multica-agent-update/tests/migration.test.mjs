@@ -134,6 +134,26 @@ try {
         assert.equal(version(fixture.auxLink, env), 'code-mode-host 1.0.0');
       });
 
+    // 回归：~/.local 已是 latest，但用户 PATH 先命中别处的旧副本（如 /opt/homebrew）。
+    // 旧实现用 command -v（脚本已前置 LOCAL_BIN）判定为 local 并因「已是最新」跳过安装，
+    // 随后 warn_shadow_copies 报失败，旧副本永远清不掉。现在必须按 migrate 处理：
+    // 装到 ~/.local、验证后卸载旧前缀。
+    scenario(entry, 'already-latest local copy still migrates away an earlier-PATH shadow', 'ok',
+      (dirs) => {
+        const localPkg = path.join(dirs.home, '.local', pkgPath);
+        const localMain = path.join(localPkg, 'bin/codex.js');
+        executable(localMain, fakeVersion(newVersion));
+        fs.writeFileSync(path.join(localPkg, 'package.json'),
+          '{"name":"@openai/codex","version":"2.0.0","bin":{"codex":"bin/codex.js"}}\n');
+        fs.symlinkSync(`../${pkgPath}/bin/codex.js`, path.join(dirs.localBin, 'codex'));
+        return oldNpm(dirs);
+      }, ({ fixture, local, env, events, status }) => {
+        assert.equal(status, 0);
+        assert(events.includes('uninstall'), 'old shadowing prefix was not uninstalled');
+        assert(!fs.existsSync(fixture), 'old shadowing command still exists');
+        assert.equal(version(local, env), newVersion);
+      });
+
     scenario(entry, 'partial install restores the exact standalone command link', 'partial',
       (dirs) => standalone(dirs, true), ({ fixture, local, env, status, events }) => {
         assert(events.includes('partial-write'), 'npm never wrote a partial replacement');

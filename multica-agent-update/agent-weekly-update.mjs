@@ -980,7 +980,7 @@ async function withProxyRetry(fn, label) {
 // ---------------------------------------------------------------------------
 
 function versionOf(name) {
-  const bin = which(name);
+  const bin = name && (path.isAbsolute(name) || name.includes(path.sep)) ? name : which(name);
   if (!bin) return null;
   const r = syncRun(bin, ['--version'], 20000);
   const out = firstLine(r.stdout) || firstLine(r.stderr);
@@ -1428,7 +1428,11 @@ function npmPrefixOfPath(real) {
  * command -v 命中——日志显示升级成功，用户跑的还是旧二进制。
  */
 function decideInstallPlan(name, pkg) {
-  const existing = which(name);
+  // 脚本已把 $LOCAL_BIN 前置，which() 总是命中 ~/.local 那份；而用户 shell 仍按
+  // 进入脚本时的 ORIGINAL_PATH 查找。两份并存且用户 PATH 先命中别处（如
+  // /opt/homebrew/bin 排在 ~/.local/bin 之前）时，必须把用户实际命中的那份当作
+  // 当前安装并按 migrate 处理，否则只更新 ~/.local 会被旧副本遮蔽、永远清不掉。
+  const existing = userPathHit(name) || which(name);
   const real = existing ? realpathSafe(existing) : null;
   const globalPrefix = opts.dryRun ? null : getNpmGlobalPrefix();
   if (!existing) {
@@ -1764,7 +1768,7 @@ async function ensureNpmTool(tool) {
   }
 
   const plan = decideInstallPlan(tool.name, tool.pkg);
-  const before = plan.existing ? versionOf(tool.name) : null;
+  const before = plan.existing ? versionOf(plan.existing) : null;
   const beforeVer = semverOf(before);
 
   log(`==> ${tool.name} 安装方式=${plan.mode}，prefix=${plan.prefix}`);
@@ -1773,8 +1777,9 @@ async function ensureNpmTool(tool) {
     log(`    需要迁移到 ${LOCAL_PREFIX}（旧位置：${plan.oldPrefix || '非 npm 安装'}）`);
   }
 
-  // 已装且已是最新：跳过安装（需求 1）。仅对本机已装（非 fresh）且版本可读的情况。
-  if (plan.existing && beforeVer && !opts.dryRun) {
+  // 已装且已是最新：跳过安装（需求 1）。仅对已经装在 ~/.local 的 local 模式：
+  // migrate（用户 PATH 命中别处旧副本）必须安装到 ~/.local 后再清掉旧位置。
+  if (plan.existing && beforeVer && !opts.dryRun && plan.mode === 'local') {
     const latest = npmLatestVersion(tool.pkg, 'latest');
     if (latest && semverOf(latest) && compareVersionsSafe(beforeVer, semverOf(latest)) === 0) {
       log(`==> ${tool.name} 已是最新（${beforeVer}），跳过安装`);
@@ -1854,8 +1859,8 @@ function resolverPath() {
 }
 
 /** 当前全局 dsh 版本（取不到返回 null） */
-function dshVersion() {
-  const bin = which('dsh');
+function dshVersion(explicitBin) {
+  const bin = explicitBin || which('dsh');
   if (!bin) return null;
   const out = firstLine(syncRun(bin, ['--version'], 20000).stdout);
   const m = out.match(/\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?/);
@@ -1899,9 +1904,8 @@ async function ensureDsh() {
     ensureNpmToolUnavailableNotice();
     return;
   }
-  const before = dshVersion();
-
   const plan = decideInstallPlan('dsh', DSH_PKG);
+  const before = dshVersion(plan.existing);
 
   // 解析目标版本：DSH_VERSION 钉死 > dist-tag（默认 latest）
   let target = null;
@@ -1917,7 +1921,8 @@ async function ensureDsh() {
 
   // 已装且已与目标版本一致：跳过重装（需求 5，避免把刚装好的 dsh 再拆一次）。
   // 只对 npm 可查询到具体版本号（latest）时比较；DSH_VERSION 显式钉死也适用。
-  if (before && !opts.dryRun) {
+  // 仅 local 模式：migrate 需要先装到 ~/.local，再处理旧的遮蔽副本。
+  if (before && !opts.dryRun && plan.mode === 'local') {
     const beforeVer = semverOf(before);
     let targetVer = semverOf(target);
     if (!targetVer && target !== DSH_VERSION) {
@@ -2364,8 +2369,8 @@ async function ensureRuntime() {
 const OPENCLAW_NPM_PACKAGE = process.env.OPENCLAW_NPM_PACKAGE || 'openclaw';
 
 /** 当前 openclaw 版本号（取不到返回 null） */
-function openclawVersion() {
-  const bin = which('openclaw');
+function openclawVersion(explicitBin) {
+  const bin = explicitBin || which('openclaw');
   if (!bin) return null;
   const out = syncRun(bin, ['--version'], 20000).stdout;
   const m = out.match(/\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?/);
@@ -2409,7 +2414,7 @@ async function ensureOpenclaw() {
   }
 
   const plan = decideInstallPlan('openclaw', OPENCLAW_NPM_PACKAGE);
-  const before = plan.existing ? openclawVersion() : null;
+  const before = plan.existing ? openclawVersion(plan.existing) : null;
 
   log(`==> openclaw 安装方式=${plan.mode}，prefix=${plan.prefix}`);
   if (plan.existing) log(`    现有命令: ${plan.existing} -> ${plan.real}（当前版本 ${before || '未知'}）`);
@@ -2496,8 +2501,8 @@ const HERMES_INSTALL_URL = process.env.HERMES_INSTALL_URL || 'https://hermesagen
 const HERMES_INSTALL_PS1_URL = process.env.HERMES_INSTALL_PS1_URL || 'https://hermesagent.com/install.ps1';
 
 /** 当前 hermes 版本号（取不到返回 null） */
-function hermesVersion() {
-  const bin = which('hermes');
+function hermesVersion(explicitBin) {
+  const bin = explicitBin || which('hermes');
   if (!bin) return null;
   const out = syncRun(bin, ['--version'], 20000).stdout;
   const m = out.match(/\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?/);
@@ -2540,8 +2545,8 @@ async function hermesSelfUpdate() {
 }
 
 async function ensureHermes() {
-  const existing = which('hermes');
-  const before = existing ? hermesVersion() : null;
+  const existing = userPathHit('hermes') || which('hermes');
+  const before = existing ? hermesVersion(existing) : null;
 
   if (!existing) {
     log(`==> hermes 未安装，运行官方安装器（HERMES_HOME=${HERMES_HOME}）`);
@@ -2636,8 +2641,8 @@ async function ensureHermes() {
 const LARK_CLI_NPM_PACKAGE = process.env.LARK_CLI_NPM_PACKAGE || '@larksuite/cli';
 
 /** 当前 lark-cli 版本号（取不到返回 null） */
-function larkCliVersion() {
-  const bin = which('lark-cli');
+function larkCliVersion(explicitBin) {
+  const bin = explicitBin || which('lark-cli');
   if (!bin) return null;
   const out = syncRun(bin, ['--version'], 20000).stdout;
   const m = out.match(/\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?/);
@@ -2684,7 +2689,7 @@ async function ensureLark() {
   }
 
   const plan = decideInstallPlan('lark-cli', LARK_CLI_NPM_PACKAGE);
-  const before = plan.existing ? larkCliVersion() : null;
+  const before = plan.existing ? larkCliVersion(plan.existing) : null;
 
   log(`==> lark-cli 安装方式=${plan.mode}，prefix=${plan.prefix}`);
   if (plan.existing) log(`    现有命令: ${plan.existing} -> ${plan.real}（当前版本 ${before || '未知'}）`);

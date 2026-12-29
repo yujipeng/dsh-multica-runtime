@@ -41,8 +41,8 @@ describe('DSH dependency compatibility contract', () => {
   // longer floats on a caret: every entry is the one validated release,
   // identical in both sections so a local install and a host install cannot
   // drift apart.
-  // Two channels are supported at once: the 0.2.2 line and the 0.3 line. The
-  // peers therefore have to span both (`>=0.2.2-rc.1 <0.4.0`) rather than pin
+  // Three channels are supported at once: 0.2.2, 0.3 and 0.4. The peers
+  // therefore have to span all of them (`>=0.2.2-rc.1 <0.5.0`) rather than pin
   // one exact release, while still being one identical range for every DSH
   // package so no two of them can be mixed across versions. The devDependencies
   // pin the single release the suite actually runs against.
@@ -54,7 +54,7 @@ describe('DSH dependency compatibility contract', () => {
       const peer = manifest.peerDependencies[packageName]
       const dev = manifest.devDependencies[packageName]
 
-      expect(peer, `${packageName} peer range`).toMatch(/^>=\d+\.\d+\.\d+-rc\.\d+ <0\.4\.0$/)
+      expect(peer, `${packageName} peer range`).toMatch(/^>=\d+\.\d+\.\d+-rc\.\d+ <0\.5\.0$/)
       expect(dev, `${packageName} dev range`).toMatch(/^\d+\.\d+\.\d+-rc\.\d+$/)
       ranges.add(peer)
     }
@@ -62,21 +62,21 @@ describe('DSH dependency compatibility contract', () => {
     expect([...ranges], 'DSH packages share one peer range').toHaveLength(1)
   })
 
-  // Cordis must span the two channels as well: 0.2.2 declares `~4.1.0` and 0.3
-  // declares `~4.2.0` (0.3.0-rc.4 declares `~4.2.1`), so the peer range has to
-  // admit exactly 4.1 and 4.2 and nothing wider — the typert protocol reads
+  // Cordis must span the channels as well: 0.2.2 declares `~4.1.0`, 0.3
+  // declares `~4.2.0`/`~4.2.1` and 0.4 declares `~4.3.0`, so the peer range has
+  // to admit 4.1, 4.2 and 4.3 and nothing wider — the typert protocol reads
   // `ctx.root` in a way a further minor bump breaks with "cannot get property
-  // root without inject". The loader has its own 1.x version line and spans
-  // 1.1 to 1.2; 0.3.0-rc.4 declares it as a tilde (`~1.2.1`).
+  // root without inject". The loader spans 1.1 to 1.3; 0.4 declares it as a
+  // tilde (`~1.3.0`).
   it('spans both channels for Cordis and the loader without admitting more', async () => {
     const manifest = await readManifest()
 
     const cordis = manifest.peerDependencies['@deepseek-ai/cordis']
-    expect(cordis, 'cordis peer range').toBe('>=4.1.0 <4.3.0')
+    expect(cordis, 'cordis peer range').toBe('>=4.1.0 <4.4.0')
     expect(manifest.devDependencies['@deepseek-ai/cordis'], 'cordis dev range').toMatch(/^~?\d+\.\d+\.\d+$/)
 
     const loader = manifest.peerDependencies['@deepseek-ai/cordis-plugin-loader']
-    expect(loader, 'loader peer range').toBe('>=1.1.0 <1.3.0')
+    expect(loader, 'loader peer range').toBe('>=1.1.0 <1.4.0')
     expect(manifest.devDependencies['@deepseek-ai/cordis-plugin-loader'], 'loader dev range').toMatch(/^[~^]\d+\.\d+\.\d+$/)
   })
 

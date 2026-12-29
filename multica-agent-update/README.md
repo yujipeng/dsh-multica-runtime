@@ -81,6 +81,15 @@ reasonix、codex、claude 和 dsh 由 npm 安装；其他工具按下表更新�
   `migrate`，进而**去卸载自己**。
 - **装完校验落点**：确认 PATH 命中的确实是 `~/.local/bin/<name>`。不成立就计入
   failures，而不是只打一行日志——否则「装在 A、跑的是 B」会被静默忽略。
+- **用户 PATH 先命中别处时的计划判定（2026-12-29 修复）**：`decide_install_plan`
+  改用进入脚本时的 `ORIGINAL_PATH` 判定「当前安装」（`user_path_hit`），而不是
+  `command -v`——脚本已把 `~/.local/bin` 前置，`command -v` 永远命中 `~/.local`
+  那份。否则当 `~/.local` 已是最新、但用户 PATH 先命中 `/opt/homebrew/bin/dsh`
+  这类旧副本时，会被误判为 `local` + 「已是最新」而跳过安装，随后
+  `warn_shadow_copies` 记失败，旧副本永远清不掉。现在这种情形按 `migrate`
+  处理：装到 `~/.local`、验证后卸载旧 npm 前缀（不可写则提示手工处理）。
+  「已是最新就跳过」也只在 `local` 模式生效；`before` 版本号读的是用户实际
+  命中的那份二进制。
 
 ### multica 升级：优先 `multica update`，install.sh 仅作回退（2026-12-15）
 
@@ -135,11 +144,11 @@ reasonix、codex、claude 和 dsh 由 npm 安装；其他工具按下表更新�
 > 插件跟不上的时候改插件（`engines.dsh`、peers、devDependencies 与代码），
 > 而不是让脚本停在旧版本上。
 
-插件从 0.2.2 起改为「一个 build 同时支持 dsh 0.2.2 与 0.3 两条通道」，其
+插件从 0.2.2 起改为「一个 build 同时支持 dsh 0.2.2、0.3 与 0.4 三条通道」，其
 `engines.dsh` 为：
 
 ```
->=0.2.2-rc.1 <0.4.0
+>=0.2.2-rc.1 <0.5.0
 ```
 
 这一条范围里有两个必须绕开的坑：
@@ -174,7 +183,12 @@ dsh 固定安装 **npm `latest`**（2026-12-19 起）：
 
 2026-12-19 本机实测：latest 为 `0.3.0-rc.4`（要求 node `^24.22.3 || >=26.13.1`），
 插件已随之把 devDependencies 升到 `0.3.0-rc.4`、插件版本号 bump 到 `0.3.0-rc.4`，
-`pnpm check` 51 项测试全部通过。
+`pnpm check` 51 项测试全部通过。2026-12-29 复测：latest 为 `0.4.0-rc.1`
+（node 要求不变），插件升到 `0.4.0-rc.1`（Cordis `~4.3.0`、loader `~1.3.0`，
+peer/engines 上界放宽到 `<0.5.0` / Cordis `<4.4.0` / loader `<1.4.0`），
+`pnpm check` 51 项通过；在真实 DSH 0.4.0-rc.1 与仍保留的 0.3.0-rc.5 launcher 下
+`--probe`、`--list-models` 与 `--stdio` 冒烟均正常（`--stdio` 走到模型调用前报
+MISSING_CREDENTIAL 属预期，本机未配 key）。
 
 ## openclaw / hermes 阶段（2026-12-24 新增，固定在 lark-cli 之前）
 
@@ -419,6 +433,24 @@ daemon 继承 `http_proxy`（2026-09-23 教训）。启动或重启后有限次�
 6. **升级前可用内存预检**：可用内存低于 `MEM_MIN_MB`（默认 512MB）警告，
    低于 `MEM_SKIP_MB`（默认 128MB）跳过本轮；阈值可用 `AWU_MEM_MIN_MB` /
    `AWU_MEM_SKIP_MB` 覆盖。macOS 用 `vm_stat`、Linux 用 `/proc/meminfo`。
+
+### 被旧副本遮蔽的 local 安装（2026-12-29）
+
+真机复现：`~/.local/bin/dsh` 已升到 `0.4.0-rc.1`，但用户 PATH 中
+`/opt/homebrew/bin` 排在 `~/.local/bin` 之前，`/opt/homebrew` 里仍是
+`0.3.0-rc.5`。旧脚本按脚本内 PATH 判成 `local`，又因版本已是最新跳过安装，
+最后 `warn_shadow_copies` 判失败、runtime 阶段被跳过。修复后：
+
+- `decide_install_plan` 用 `user_path_hit`（`ORIGINAL_PATH`）取当前安装；
+  此时判为 `migrate /opt/homebrew`，`before` 版本号从该副本读取（0.3.0-rc.5）。
+- `local` 模式才允许「已是最新跳过」；`migrate` 一律先装到 `~/.local`、验证
+  `--version`，再卸载旧前缀（可写时自动 `npm uninstall -g --prefix=...`）。
+- 回归测试：`migration.test.mjs` 新增「already-latest local copy still migrates
+  away an earlier-PATH shadow」（`.sh` / `.mjs` 各一条）。
+- 真机结果：`/opt/homebrew/bin/dsh` 已卸载，`which -a dsh` 只剩
+  `~/.local/bin/dsh`（0.4.0-rc.1）；`dsh plugin add` 与 `--list-models` 通过。
+  该轮唯一失败是 `multica daemon start`：`mica.os-uat.tcredit.com` 当时的 TLS
+  握手超时（本机网络问题，与 agent 更新无关）。
 
 ## 仍需人工决定的点
 

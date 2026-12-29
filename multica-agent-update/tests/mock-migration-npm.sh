@@ -27,9 +27,16 @@ if [ "$action" = uninstall ]; then
 fi
 [ "$prefix" = "$HOME/.local" ] || exit 2
 target="$prefix/bin/codex"
+package="$prefix/lib/node_modules/@openai/codex"
+# npm 可以覆盖自己管理的旧入口；只有别的东西（独立安装/悬空链接）占着才 EEXIST。
 if [ -e "$target" ] || [ -L "$target" ]; then
-    echo 'npm ERR! EEXIST (test fixture)' >&2
-    exit 17
+    case "$(readlink "$target" 2>/dev/null || true)" in
+        ../lib/node_modules/@openai/codex/*) rm -f "$target" ;;
+        *)
+            echo 'npm ERR! EEXIST (test fixture)' >&2
+            exit 17
+            ;;
+    esac
 fi
 case "$TEST_INSTALL" in
     fail) echo 'npm ERR! EACCES (test fixture)' >&2; exit 13 ;;
@@ -37,7 +44,6 @@ case "$TEST_INSTALL" in
     partial|broken|ok) ;;
     *) exit 2 ;;
 esac
-package="$prefix/lib/node_modules/@openai/codex"
 mkdir -p "$package/bin"
 printf '%s\n' '{"name":"@openai/codex","version":"2.0.0","bin":{"codex":"bin/codex.js"}}' >"$package/package.json"
 if [ "$TEST_INSTALL" = ok ]; then

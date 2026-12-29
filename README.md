@@ -21,27 +21,32 @@ For a complete Linux/macOS installation walkthrough, see the
 [Linux/macOS installation guide](docs/install-agent-runtime.md).
 
 The DSH packages used by this plugin are public npm packages. One build serves
-both the DSH `0.2.2` and `0.3` channels; `engines.dsh` declares
-`>=0.2.2-rc.1 <0.4.0` and DSH refuses to load the bundle outside it. The peers
-span both channels as a single identical range per package so no two DSH
+the DSH `0.2.2`, `0.3` and `0.4` channels; `engines.dsh` declares
+`>=0.2.2-rc.1 <0.5.0` and DSH refuses to load the bundle outside it. The peers
+span all three channels as a single identical range per package so no two DSH
 packages can be mixed across versions, while `devDependencies` pin the one
-release the suite runs against. Both `4.1` and `4.2` Cordis are admitted
-(`>=4.1.0 <4.3.0`) but nothing wider: each channel declares a tilde range and a
+release the suite runs against (`0.4.0-rc.1`). Cordis 4.1 through 4.3 are
+admitted (`>=4.1.0 <4.4.0`) and cordis-plugin-loader 1.1 through 1.3
+(`>=1.1.0 <1.4.0`) but nothing wider: each channel declares a tilde range and a
 further minor bump breaks the typert protocol with "cannot get property root
 without inject". No lockfile is committed.
 
-Dual support works because the surface the bridge drives is stable across the
-two channels: `AgentSetup(agentCtx, agent)`, `AgentRegistry.create/resume`,
-`agent.model.select()`, and the single-argument `installModelSelection(agentCtx)`
-all match, so a model or reasoning-effort change reaches a resumed Session as
-well as a new one — the older `ModelSelectionRef` rewrite stopped persisting on
-resume. The one place the channels differ is `McpClient.Config`: 0.3 made
-`toolLoading` and `catalogDescriptionMaxLength` required, while 0.2.2 has no
-such fields and its schema drops unknown keys, so supplying them
-unconditionally is what keeps one build valid on both. They are set to `eager`
-and `160`.
+Support across the channels works because the surface the bridge drives is
+stable: `AgentSetup(agentCtx, agent)`, `AgentRegistry.create/resume`,
+`agent.model.select()`, `installModelSelection(agentCtx)`, the block and message
+shapes it reads, and the optional `subagents` tree lifecycle all match, so a
+model or reasoning-effort change reaches a resumed Session as well as a new one
+— the older `ModelSelectionRef` rewrite stopped persisting on resume. 0.4 made
+`sessionId` optional on `AgentRegistry.create` (the bridge keeps passing its
+own `multica-<uuid>`), replaced the factory-level `createAgent` hook with
+`start`, and moved the `MessageSourceMap` augmentations onto
+`@deepseek-ai/dsh-llm/types`; none of that changes the bridge's calls. The one
+place the channels differ is `McpClient.Config`: 0.3 made `toolLoading` and
+`catalogDescriptionMaxLength` required, while 0.2.2 has no such fields and its
+schema drops unknown keys, so supplying them unconditionally is what keeps one
+build valid on all of them. They are set to `eager` and `160`.
 
-DSH 0.3 also ships a one-shot `dsh-headless` bundle that looks like a
+DSH 0.3 and later ship a one-shot `dsh-headless` bundle that looks like a
 replacement for this bridge. It is not one — see
 [Why the bridge is not built on `dsh-headless`](#why-the-bridge-is-not-built-on-dsh-headless).
 
@@ -126,7 +131,7 @@ must not be stored in this repository.
 
 ## Why the bridge is not built on `dsh-headless`
 
-DSH 0.3 ships `@deepseek-ai/dsh-headless`, a one-shot direct-driver bundle that
+DSH 0.3 and later ship `@deepseek-ai/dsh-headless`, a one-shot direct-driver bundle that
 at first looks like it could replace this bridge. It cannot carry the Multica
 contract, for reasons visible in its own plugin surface:
 
